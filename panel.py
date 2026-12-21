@@ -1130,7 +1130,7 @@ function renderWavePlayers() {
   const sel = document.getElementById('wPlayer');
   const players = waveState.players || [];
   let chosen = waveState.selectedPlayerId || sel.value || '';
-  const sig = players.map(p => `${p.player_id}|${p.name}|${p.available}|${p.playback_state}`).join('\n');
+  const sig = players.map(p => `${p.player_id}|${p.name}|${p.available}|${p.playback_state}`).join('\\n');
   if (players.length && sel.dataset.sig === sig && sel.options.length === players.length) {
     if (chosen && players.some(p => p.player_id === chosen)) {
       sel.value = chosen;

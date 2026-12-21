@@ -4,8 +4,11 @@ import io
 import json
 from pathlib import Path
 import random
+import re
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import types
@@ -2027,4 +2030,41 @@ def test_panel_client_disconnect_swallowed_and_no_404_fallthrough(tmp_path, monk
             srv.handle_error(None, ("127.0.0.1", 2))
         assert sup_calls == [("127.0.0.1", 2)]
     finally:
+        eng.close()
+
+
+def test_panel_rendered_html_script_passes_node_check(tmp_path, monkeypatch):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": ""}, ma=_offline_ma())
+    monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+    panel._rate_buckets.clear()
+
+    srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        code, _, html = _http_req(base, "GET", "/")
+        assert code == 200
+        assert html == panel.HTML_PAGE
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S | re.I)
+        assert len(scripts) >= 1
+        for idx, script in enumerate(scripts):
+            assert all(ord(ch) >= 32 or ch in ("\n", "\r", "\t") for ch in script), (
+                f"script[{idx}] contains unexpected control character"
+            )
+            js_file = tmp_path / f"panel_script_{idx}.js"
+            js_file.write_text(script, encoding="utf-8", newline="")
+            res = subprocess.run(
+                [node, "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert res.returncode == 0, f"script[{idx}] failed node --check:\n{res.stderr}\n{res.stdout}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
         eng.close()
