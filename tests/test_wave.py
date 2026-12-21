@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import random
+import socket
 import sqlite3
 import sys
 import threading
@@ -1913,4 +1914,117 @@ def test_live_feedback_uri_norm_strict_player_radio_and_http_contracts(tmp_path,
     finally:
         srv.shutdown()
         srv.server_close()
+        eng.close()
+
+
+def _raw_http_req(port, request_bytes):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request_bytes)
+        chunks = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def test_panel_single_http_response_no_trailing_404(tmp_path, monkeypatch):
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": ""}, ma=_offline_ma())
+    monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+    panel._rate_buckets.clear()
+
+    srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # GET / returns exactly one 200 response
+        raw_html = _raw_http_req(port, b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        assert raw_html.count(b"HTTP/1.") == 1
+        assert raw_html.startswith(b"HTTP/1.0 200 OK")
+
+        # Handled GET /api/wave/profiles must NOT append a second 404 response
+        raw_get = _raw_http_req(port, b"GET /api/wave/profiles HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        assert raw_get.count(b"HTTP/1.") == 1
+        assert raw_get.startswith(b"HTTP/1.0 200 OK")
+        assert b'"Not found"' not in raw_get
+
+        # Handled POST /api/wave/playlists returns exactly one 201 response
+        payload = json.dumps({"profile": "Дом", "name": "TestSingle"}).encode("utf-8")
+        post_req = (
+            b"POST /api/wave/playlists HTTP/1.0\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+        raw_post = _raw_http_req(port, post_req)
+        assert raw_post.count(b"HTTP/1.") == 1
+        assert raw_post.startswith(b"HTTP/1.0 201 Created")
+        pl_id = json.loads(raw_post.split(b"\r\n\r\n", 1)[1])["id"]
+
+        # Handled DELETE /api/wave/playlists/<id> returns exactly one 200 response
+        del_req = f"DELETE /api/wave/playlists/{pl_id} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii")
+        raw_del = _raw_http_req(port, del_req)
+        assert raw_del.count(b"HTTP/1.") == 1
+        assert raw_del.startswith(b"HTTP/1.0 200 OK")
+
+        # Unknown /api/wave/* route still returns a single 404 response
+        raw_404 = _raw_http_req(port, b"GET /api/wave/no_such_route HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        assert raw_404.count(b"HTTP/1.") == 1
+        assert raw_404.startswith(b"HTTP/1.0 404 Not Found")
+        assert b'"Not found"' in raw_404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()
+
+
+@pytest.mark.parametrize("exc_cls", [BrokenPipeError, ConnectionResetError, ConnectionAbortedError])
+def test_panel_client_disconnect_swallowed_and_no_404_fallthrough(tmp_path, monkeypatch, capsys, exc_cls):
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": ""}, ma=_offline_ma())
+    monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+    try:
+        # Disconnect during wfile.write inside _json and _html
+        for method_name, arg in [("_json", (200, {"ok": True})), ("_html", (200, "<h1>ok</h1>"))]:
+            h = panel.Handler.__new__(panel.Handler)
+            h.close_connection = False
+            h.send_response = lambda _c: None
+            h.send_header = lambda _k, _v: None
+            h.end_headers = lambda: None
+            h.wfile = types.SimpleNamespace(write=lambda _b: (_ for _ in ()).throw(exc_cls("gone")))
+            assert getattr(h, method_name)(*arg) is True
+            assert h.close_connection is True
+
+        # Disconnect during end_headers inside a handled GET /api/wave/profiles
+        # must NOT fall through to 404 or log [wave GET err]
+        calls = []
+        h = panel.Handler.__new__(panel.Handler)
+        h.path = "/api/wave/profiles"
+        h.headers = {"Host": "127.0.0.1"}
+        h.close_connection = False
+        h.send_response = lambda code: calls.append(code)
+        h.send_header = lambda _k, _v: None
+        h.end_headers = lambda: (_ for _ in ()).throw(exc_cls("gone"))
+        h.wfile = types.SimpleNamespace(write=lambda _b: (_ for _ in ()).throw(AssertionError("should not write")))
+        assert h.do_GET() is True
+        assert calls == [200]
+        assert h.close_connection is True
+        assert "[wave GET err]" not in capsys.readouterr().out
+
+        # PanelServer.handle_error suppresses disconnect errors and delegates others
+        srv = panel.PanelServer.__new__(panel.PanelServer)
+        sup_calls = []
+        monkeypatch.setattr(panel.ThreadingHTTPServer, "handle_error", lambda self, req, addr: sup_calls.append(addr))
+        try:
+            raise exc_cls("disconnect")
+        except exc_cls:
+            srv.handle_error(None, ("127.0.0.1", 1))
+        assert sup_calls == []
+        try:
+            raise RuntimeError("real bug")
+        except RuntimeError:
+            srv.handle_error(None, ("127.0.0.1", 2))
+        assert sup_calls == [("127.0.0.1", 2)]
+    finally:
         eng.close()

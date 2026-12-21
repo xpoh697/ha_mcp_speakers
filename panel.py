@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -27,6 +28,7 @@ _ALLOWED_EXTRA_HOSTS = {
     for h in os.environ.get("WAVE_ALLOWED_HOSTS", "").split(",")
     if h.strip()
 }
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
 def _is_allowed_host(host_header):
@@ -1663,17 +1665,42 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _send_bytes(self, code, body, content_type, extra_headers=None, close=False):
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for name, value in extra_headers.items():
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            if close or self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except _CLIENT_DISCONNECT_ERRORS:
+            self.close_connection = True
+        return True
+
     def _json(self, code, data, close=False):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        if close or self.close_connection:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        return self._send_bytes(code, body, "application/json; charset=utf-8", close=close)
+
+    def _html(self, code, html, close=False):
+        body = html.encode("utf-8")
+        return self._send_bytes(
+            code,
+            body,
+            "text/html; charset=utf-8",
+            extra_headers={
+                "Content-Security-Policy": (
+                    "default-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; "
+                    "script-src 'unsafe-inline'; img-src 'self' data:"
+                ),
+            },
+            close=close,
+        )
 
     def _drain_request_body(self, content_length, cap=MAX_BODY_BYTES + 65536):
         """Drain a bounded prefix so closing after 400 does not trigger TCP RST on Windows loopback."""
@@ -1850,19 +1877,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/" or path == "/index.html":
-            body = HTML_PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:",
-            )
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
+            return self._html(200, HTML_PAGE)
 
         if path.startswith("/api/wave/"):
             if not _is_allowed_host(self.headers.get("Host")):
@@ -1919,6 +1934,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(404, {"error": str(exc)})
             except ValueError as exc:
                 return self._json(400, {"error": str(exc)})
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+                return True
             except Exception as exc:
                 print(f"[wave POST err] {path}: {type(exc).__name__}", flush=True)
                 return self._json(500, {"error": "Внутренняя ошибка волны"})
@@ -1993,6 +2011,11 @@ class Handler(BaseHTTPRequestHandler):
 class PanelServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], _CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
 
 
 if __name__ == "__main__":
