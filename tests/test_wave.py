@@ -2641,3 +2641,435 @@ def test_server_ma_play_tool_and_panel_endpoint(tmp_path, monkeypatch):
         srv.shutdown()
         srv.server_close()
         eng.close()
+
+
+def test_identity_map_crud_and_auth(tmp_path, monkeypatch):
+    tok_file = tmp_path / "internal-api.token"
+    tok_val = "d" * 64
+    tok_file.write_text(tok_val + "\n", encoding="utf-8")
+    key_file = tmp_path / "identity-hmac.key"
+    hmac_hex = "e" * 64
+    key_file.write_text(hmac_hex + "\n", encoding="utf-8")
+    imap_file = tmp_path / "identity_map.json"
+    sp_file = tmp_path / "speakers.json"
+    sp_file.write_text(json.dumps({"speakers": [
+        {"id": "mini3-cabinet", "name": "Мини 3", "host": "192.168.100.235", "port": 2222},
+    ]}), encoding="utf-8")
+
+    monkeypatch.setattr(panel, "INTERNAL_API_TOKEN_PATH", str(tok_file))
+    monkeypatch.setattr(panel, "IDENTITY_HMAC_KEY_PATH", str(key_file))
+    monkeypatch.setattr(panel, "IDENTITY_MAP_PATH", str(imap_file))
+    monkeypatch.setattr(panel, "SPEAKERS_FILE", str(sp_file))
+    monkeypatch.setattr(panel, "_INTERNAL_TOKEN_ENFORCED", True)
+    panel._rate_buckets.clear()
+
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095"}, ma=_offline_ma())
+    monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+
+    srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # All /api/identity/* routes including GET require authorization
+        for method, p, body in [
+            ("GET", "/api/identity/overview", None),
+            ("GET", "/api/identity/speakers", None),
+            ("POST", "/api/identity/map", {"mcp_user_id": "u_vitaly", "profile": "Виталий"}),
+            ("DELETE", "/api/identity/map/u_vitaly", None),
+            ("POST", "/api/identity/speakers/mini3-cabinet/sync", {}),
+            ("POST", "/api/identity/ma_tokens", {"origin": "http://192.168.100.5:8095", "tokens": {"Виталий": "secret"}}),
+            ("POST", "/api/identity/ma_tokens/test", {"profile": "Виталий"}),
+            ("DELETE", "/api/identity/ma_tokens/%D0%92%D0%B8%D1%82%D0%B0%D0%BB%D0%B8%D0%B9", None),
+        ]:
+            code, _, _ = _http_req(base, method, p, body=body)
+            assert code == 403, f"expected 403 for unauth {method} {p}, got {code}"
+
+        # Sec-Fetch-Site: cross-site rejected even with valid token
+        code_sfs, _, _ = _http_req(
+            base, "POST", "/api/identity/map",
+            body={"mcp_user_id": "u_vitaly", "profile": "Виталий"},
+            extra_headers={"X-Internal-Token": tok_val, "Sec-Fetch-Site": "cross-site"},
+        )
+        assert code_sfs == 403
+
+        # Trusted ingress peer check works
+        dummy_h = object.__new__(panel.Handler)
+        dummy_h.headers = {"Host": "192.168.100.5:8099", "X-Ingress-Path": "/api/hassio_ingress/x"}
+        dummy_h.client_address = ("172.30.32.2", 51234)
+        assert dummy_h._is_authorized_mutation() is True
+
+        # Authorized overview returns no secrets
+        code_ov, _, raw_ov = _http_req(base, "GET", "/api/identity/overview", extra_headers={"X-Internal-Token": tok_val})
+        assert code_ov == 200
+        assert hmac_hex not in raw_ov and tok_val not in raw_ov
+        ov = json.loads(raw_ov)
+        assert ov["hmac_key_present"] is True and ov["fallback_profile"] == "Дом"
+        assert ov["ma_users"]["available"] is False
+
+        # Invalid mcp_user_id / unknown profile rejected
+        for bad_uid in ("../etc", "u vitaly", "a" * 33, "u$bad"):
+            c_bad, _, _ = _http_req(
+                base, "POST", "/api/identity/map",
+                body={"mcp_user_id": bad_uid, "profile": "Виталий"},
+                extra_headers={"X-Internal-Token": tok_val},
+            )
+            assert c_bad == 400
+        c_unkp, _, _ = _http_req(
+            base, "POST", "/api/identity/map",
+            body={"mcp_user_id": "u_ghost", "profile": "Несуществующий"},
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_unkp == 400
+
+        # Valid upsert + canonicalization + delete
+        c_ok1, _, _ = _http_req(
+            base, "POST", "/api/identity/map",
+            body={"mcp_user_id": "u_vitaly", "profile": "Виталий"},
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_ok1 == 200
+        c_ok2, _, raw_ok2 = _http_req(
+            base, "POST", "/api/identity/map",
+            body={"mcp_user_id": "u_tanya", "profile": "Таня"},
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_ok2 == 200 and json.loads(raw_ok2)["identity_map"] == {"u_vitaly": "Виталий", "u_tanya": "Таня"}
+
+        c_del, _, raw_del = _http_req(base, "DELETE", "/api/identity/map/u_vitaly", extra_headers={"X-Internal-Token": tok_val})
+        assert c_del == 200 and json.loads(raw_del)["identity_map"] == {"u_tanya": "Таня"}
+        c_del2, _, _ = _http_req(base, "DELETE", "/api/identity/map/u_vitaly", extra_headers={"X-Internal-Token": tok_val})
+        assert c_del2 == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()
+
+
+def test_identity_speaker_safe_read_and_stdin_sync(tmp_path, monkeypatch):
+    key_file = tmp_path / "identity-hmac.key"
+    hmac_hex = "ab" * 32
+    key_file.write_text(hmac_hex + "\n", encoding="utf-8")
+    monkeypatch.setattr(panel, "IDENTITY_HMAC_KEY_PATH", str(key_file))
+
+    raw_ui = {
+        "enabled": True,
+        "inject_prompt": True,
+        "forward_mcp_headers": False,
+        "forward_mcp_servers": ["other"],
+        "speaker_id": "mini3-cabinet",
+        "profiles": [
+            {
+                "name": "Виталий",
+                "profile": "Виталий",
+                "mcp_user_id": "u_vitaly",
+                "person_id": "RAW_PERSON_111",
+                "pers_id": "RAW_PERS_222",
+                "yandex_uid": "RAW_UID_333",
+                "scoring_user_id": "RAW_SCORE_444",
+                "puid": "RAW_PUID_555",
+                "origin_device_id": "RAW_DEV_666",
+                "voiceprint": "RAW_VP_777",
+            }
+        ],
+    }
+    sp = {"id": "mini3-cabinet", "name": "Мини 3", "host": "192.168.100.235", "port": 2222, "music_provider": "music_assistant"}
+    state = {"ver": "0.8.2-id3", "ui": raw_ui, "sync_out": "SYNC_VERIFIED\n"}
+    calls = []
+
+    def fake_ssh(speaker, cmd, stdin_bytes=None, timeout=20):
+        calls.append((cmd, stdin_bytes))
+        if "===USER_ID===" in cmd:
+            return 0, f"===BRIDGE_VER===\n{state['ver']}\n===USER_ID_EXISTS===\nYES\n===USER_ID===\n{json.dumps(state['ui'])}", ""
+        return 0 if "SYNC_VERIFIED" in state["sync_out"] else 1, state["sync_out"], ""
+
+    monkeypatch.setattr(panel, "_identity_ssh_run", fake_ssh)
+
+    # 1) Safe read strips ALL raw biometric IDs and never reads runtime.env
+    safe = panel.read_speaker_identity_safe(sp)
+    safe_json = json.dumps(safe, ensure_ascii=False)
+    for marker in ("RAW_PERSON_111", "RAW_PERS_222", "RAW_UID_333", "RAW_SCORE_444", "RAW_PUID_555", "RAW_DEV_666", "RAW_VP_777", "person_id", "pers_id", "yandex_uid", "scoring_user_id", "voiceprint"):
+        assert marker not in safe_json
+    assert "runtime.env" not in calls[0][0]
+    assert safe["identity_capable"] is True and safe["profiles"][0]["has_biometry"] is True
+
+    # 2) Sync rejects versions < 0.8.2-id3
+    state["ver"] = "0.8.2-id2"
+    ok_old, res_old = panel.sync_speaker_identity(sp, enable=True)
+    assert ok_old is False and res_old["status"] == "unsupported_version"
+
+    # 3) Sync enable=True uses stdin ONLY for HMAC key, never reads runtime.env, preserves raw IDs, merges forward_mcp_servers
+    state["ver"] = "0.8.2-id3"
+    calls.clear()
+    ok_sync, res_sync = panel.sync_speaker_identity(sp, enable=True, profile_mcp_ids={"Виталий": "u_vit_new"})
+    assert ok_sync is True and res_sync["forward_mcp_headers"] is True
+    assert "runtime.env" not in calls[0][0]
+    sync_cmd, sync_stdin = calls[1]
+    assert hmac_hex not in sync_cmd
+    assert "DIAG_VERIFY_FAILED" in sync_cmd and "rm -f" in sync_cmd and "rollback" in sync_cmd
+    line1, rest_ui = sync_stdin.decode("utf-8").split("\n", 1)
+    assert line1 == hmac_hex
+    sent_ui = json.loads(rest_ui)
+    assert sent_ui["forward_mcp_headers"] is True
+    assert sent_ui["forward_mcp_servers"] == ["other", "home"]
+    assert sent_ui["mcp_identity_secret_env"] == "QUASAR_MCP_IDENTITY_SECRET"
+    assert sent_ui["profiles"][0]["mcp_user_id"] == "u_vit_new"
+    assert sent_ui["profiles"][0]["person_id"] == "RAW_PERSON_111"
+    assert sent_ui["profiles"][0]["pers_id"] == "RAW_PERS_222"
+    assert sent_ui["profiles"][0]["yandex_uid"] == "RAW_UID_333"
+    assert sent_ui["profiles"][0]["scoring_user_id"] == "RAW_SCORE_444"
+    assert hmac_hex not in json.dumps(res_sync) and "RAW_PERSON_111" not in json.dumps(res_sync)
+
+    # 4) Verify failure triggers error response (rollback handled remotely)
+    state["sync_out"] = "DIAG_VERIFY_FAILED\n"
+    ok_fail, res_fail = panel.sync_speaker_identity(sp, enable=True)
+    assert ok_fail is False and res_fail["status"] == "diag_verify_failed"
+
+    # 5) Disable sends empty line 1 (leaves runtime.env untouched) and sets forward_mcp_headers=False
+    state["sync_out"] = "SYNC_VERIFIED\n"
+    calls.clear()
+    ok_dis, res_dis = panel.sync_speaker_identity(sp, enable=False)
+    assert ok_dis is True and res_dis["forward_mcp_headers"] is False
+    d_line1, d_rest = calls[1][1].decode("utf-8").split("\n", 1)
+    assert d_line1 == "" and json.loads(d_rest)["forward_mcp_headers"] is False
+
+    # 6) Busy lock prevents concurrent sync on same speaker
+    lk = panel._get_speaker_sync_lock(sp["id"])
+    assert lk.acquire(blocking=False)
+    try:
+        ok_busy, res_busy = panel.sync_speaker_identity(sp, enable=True)
+        assert ok_busy is False and res_busy["status"] == "busy"
+    finally:
+        lk.release()
+
+
+def test_identity_ma_tokens_write_only_origin_pin_and_test(tmp_path, monkeypatch):
+    tok_file = tmp_path / "internal-api.token"
+    tok_val = "f" * 64
+    tok_file.write_text(tok_val + "\n", encoding="utf-8")
+    ma_tokens_file = tmp_path / "ma_user_tokens.json"
+    ma_url = "http://192.168.100.5:8095"
+
+    monkeypatch.setattr(panel, "INTERNAL_API_TOKEN_PATH", str(tok_file))
+    monkeypatch.setattr(panel, "_INTERNAL_TOKEN_ENFORCED", True)
+    panel._rate_buckets.clear()
+
+    class _TestMA(_FakePlaylistMA):
+        def __init__(self):
+            super().__init__()
+            self.me_mode = "ok"
+            self.users_mode = "ok"
+            self.http_calls = 0
+
+        def call_as_user(self, url, user_token, command, args=None, timeout=6.0):
+            self.http_calls += 1
+            assert command == "auth/me"
+            if self.me_mode == "ok":
+                return {"display_name": "Vitaly MA", "username": "vitaly"}
+            if self.me_mode == "forbidden":
+                raise we.MusicAssistantError("user_not_permitted", "secret_err_body_do_not_leak")
+            if self.me_mode == "unauthorized":
+                raise we.MusicAssistantError("auth_required", "secret_err_body_do_not_leak")
+            if self.me_mode == "offline":
+                raise we.MusicAssistantError("offline", "secret_err_body_do_not_leak")
+            raise RuntimeError("boom secret_err_body")
+
+        def call(self, url, token, command, args=None):
+            if command == "auth/users":
+                if self.users_mode == "ok":
+                    return [{"user_id": "u1", "username": "vitaly", "display_name": "Виталий", "role": "admin"}]
+                raise we.MusicAssistantError("ma_error", "forbidden")
+            return []
+
+    ma = _TestMA()
+    eng = _make_engine(tmp_path, options={"ma_url": ma_url, "ma_token": "admin_tok"}, ma=ma)
+    eng.ma_user_tokens_path = str(ma_tokens_file)
+    monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+
+    srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # Reject foreign origin (C-1)
+        c_bad_o, _, _ = _http_req(
+            base, "POST", "/api/identity/ma_tokens",
+            body={"origin": "http://evil.example:9999", "tokens": {"Виталий": "llat_vitaly_123456"}},
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_bad_o == 400
+
+        # Save tokens -> write-only response (never echoes token or mask)
+        c_save, _, raw_save = _http_req(
+            base, "POST", "/api/identity/ma_tokens",
+            body={"origin": ma_url, "tokens": {"Виталий": "llat_vitaly_secret_123456", "Дом": "llat_home_secret_654321"}},
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_save == 200
+        assert "llat_vitaly" not in raw_save and "llat_home" not in raw_save and "123456" not in raw_save
+        sv = json.loads(raw_save)
+        assert sv["configured_profiles"]["Виталий"] is True
+        assert sv["configured_profiles"]["Дом"] is True
+        assert sv["configured_profiles"]["Таня"] is False
+
+        # Empty string keeps existing token intact
+        c_keep, _, _ = _http_req(
+            base, "POST", "/api/identity/ma_tokens",
+            body={"origin": ma_url, "tokens": {"Виталий": ""}},
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_keep == 200
+        disk = json.loads(ma_tokens_file.read_text(encoding="utf-8"))
+        assert disk["tokens"]["Виталий"] == "llat_vitaly_secret_123456"
+
+        # GET overview returns MA users and NO token values
+        c_ov, _, raw_ov = _http_req(base, "GET", "/api/identity/overview", extra_headers={"X-Internal-Token": tok_val})
+        assert c_ov == 200 and "llat_vitaly" not in raw_ov and "admin_tok" not in raw_ov
+        assert json.loads(raw_ov)["ma_users"]["available"] is True
+
+        # Graceful fallback when auth/users is unavailable
+        ma.users_mode = "error"
+        assert eng.list_ma_users()["available"] is False
+
+        # Test token maps statuses strictly to enums without leaking error body
+        for mode, exp in [("ok", "ok"), ("forbidden", "forbidden"), ("unauthorized", "unauthorized"), ("offline", "offline"), ("crash", "error")]:
+            ma.me_mode = mode
+            c_t, _, raw_t = _http_req(
+                base, "POST", "/api/identity/ma_tokens/test",
+                body={"profile": "Виталий"},
+                extra_headers={"X-Internal-Token": tok_val},
+            )
+            assert c_t == 200
+            assert "secret_err_body" not in raw_t and "llat_vitaly" not in raw_t
+            assert json.loads(raw_t)["status"] == exp
+
+        # Mismatched file origin blocks test WITHOUT making HTTP call
+        ma_tokens_file.write_text(json.dumps({"origin": "http://other:8095", "tokens": {"Виталий": "llat_x_1234567890"}}), encoding="utf-8")
+        before_calls = ma.http_calls
+        c_mm, _, raw_mm = _http_req(
+            base, "POST", "/api/identity/ma_tokens/test",
+            body={"profile": "Виталий"},
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_mm == 200 and json.loads(raw_mm)["status"] == "origin_mismatch"
+        assert ma.http_calls == before_calls
+
+        # Restore matching origin and DELETE one profile token
+        ma_tokens_file.write_text(json.dumps({"origin": ma_url, "tokens": {"Виталий": "llat_v_1234567890", "Дом": "llat_h_1234567890"}}), encoding="utf-8")
+        c_del, _, raw_del = _http_req(
+            base, "DELETE", "/api/identity/ma_tokens/%D0%92%D0%B8%D1%82%D0%B0%D0%BB%D0%B8%D0%B9",
+            extra_headers={"X-Internal-Token": tok_val},
+        )
+        assert c_del == 200
+        dl = json.loads(raw_del)
+        assert dl["configured_profiles"]["Виталий"] is False and dl["configured_profiles"]["Дом"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()
+
+
+def test_identity_security_hardening_ssh_symlinks_concurrency_and_audit(tmp_path, monkeypatch, capsys):
+    # 1) SSH argument injection rejected in _validate_ssh_target, _identity_ssh_run, and POST /api/speakers
+    for bad_host in ("-oProxyCommand=id", "--evil", "192.168.100.5;id", "host with space", ""):
+        with pytest.raises(ValueError):
+            panel._validate_ssh_target(bad_host, 2222, "root")
+    for bad_port in (0, 65536, -1, "abc"):
+        with pytest.raises(ValueError):
+            panel._validate_ssh_target("192.168.100.235", bad_port, "root")
+    with pytest.raises(ValueError):
+        panel._validate_ssh_target("192.168.100.235", 2222, "-evil")
+
+    spawned = []
+    monkeypatch.setattr(panel.subprocess, "run", lambda args, **kw: (spawned.append(args), types.SimpleNamespace(returncode=0, stdout=b"ok", stderr=b""))[1])
+    rc_bad, _, _ = panel._identity_ssh_run({"host": "-oProxyCommand=id", "port": 2222, "user": "root"}, "echo hi")
+    assert rc_bad == 2 and spawned == []
+    rc_ok, _, _ = panel._identity_ssh_run({"host": "192.168.100.235", "port": 2222, "user": "root"}, "echo hi")
+    assert rc_ok == 0 and "--" in spawned[0]
+    assert spawned[0][spawned[0].index("--") + 1] == "root@192.168.100.235"
+
+    # 2) POST /api/speakers rejects host starting with '-' and invalid port
+    tok_file = tmp_path / "internal-api.token"
+    tok_val = "1" * 64
+    tok_file.write_text(tok_val + "\n", encoding="utf-8")
+    sp_file = tmp_path / "speakers.json"
+    sp_file.write_text('{"speakers":[]}', encoding="utf-8")
+    monkeypatch.setattr(panel, "INTERNAL_API_TOKEN_PATH", str(tok_file))
+    monkeypatch.setattr(panel, "SPEAKERS_FILE", str(sp_file))
+    monkeypatch.setattr(panel, "_INTERNAL_TOKEN_ENFORCED", True)
+    srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        c_inj, _, _ = _http_req(base, "POST", "/api/speakers", body={"name": "Bad", "host": "-oProxyCommand=id", "port": 2222}, extra_headers={"X-Internal-Token": tok_val})
+        assert c_inj == 400
+        c_port, _, _ = _http_req(base, "POST", "/api/speakers", body={"name": "Bad", "host": "192.168.100.10", "port": 70000}, extra_headers={"X-Internal-Token": tok_val})
+        assert c_port == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3) _audit_identity_admin hashes mcp_user_id and drops secret/token/key fields
+    panel._audit_identity_admin("identity_map_upsert", mcp_user_id="u_vitaly_plain", profile="Виталий", api_key="SECRET", hmac_key="SECRET2")
+    out_log = capsys.readouterr().out
+    assert "u_vitaly_plain" not in out_log and "mcp_user_id_hash" in out_log and "SECRET" not in out_log
+
+    # 4) _read_hmac_key_hex rejects odd-length hex
+    odd_key = tmp_path / "odd.key"
+    odd_key.write_text("a" * 33 + "\n", encoding="utf-8")
+    monkeypatch.setattr(panel, "IDENTITY_HMAC_KEY_PATH", str(odd_key))
+    assert panel._read_hmac_key_hex() == ""
+
+    # 5) Concurrent identity_map upsert preserves all entries (no lost updates)
+    imap_file = tmp_path / "imap_conc.json"
+    monkeypatch.setattr(panel, "IDENTITY_MAP_PATH", str(imap_file))
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(panel.upsert_identity_map_entry, f"u_{i}", "Дом") for i in range(20)]
+        for f in futs:
+            f.result()
+    assert len(panel.load_identity_map()) == 20
+    assert panel.delete_identity_map_entry("u_0") is not None
+    assert panel.delete_identity_map_entry("u_0") is None
+    assert len(panel.load_identity_map()) == 19
+
+    # 6) Concurrent update_ma_user_tokens preserves both updates & refuses symlink
+    ma_tok_file = tmp_path / "ma_tok_conc.json"
+    ma_url = "http://192.168.100.5:8095"
+    eng = _make_engine(tmp_path, options={"ma_url": ma_url}, ma=_offline_ma())
+    eng.ma_user_tokens_path = str(ma_tok_file)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(eng.update_ma_user_tokens, {"Виталий": "tok_v_1234567890"}, ma_url)
+            f2 = ex.submit(eng.update_ma_user_tokens, {"Таня": "tok_t_1234567890"}, ma_url)
+            f1.result()
+            f2.result()
+        det = eng.get_ma_user_tokens_detail()
+        assert det["configured_profiles"]["Виталий"] is True
+        assert det["configured_profiles"]["Таня"] is True
+
+        monkeypatch.setattr(we.os.path, "islink", lambda p: str(p) == str(ma_tok_file))
+        with pytest.raises(ValueError):
+            eng.update_ma_user_tokens({"Дом": "tok_h_1234567890"}, ma_url)
+    finally:
+        eng.close()
+
+    # 7) Remote sync script includes set +x, symlink checks, HAD_UI=0 rm, rollback before mv, and grep -Eq DIAG check
+    key_file = tmp_path / "valid.key"
+    key_file.write_text("cd" * 32 + "\n", encoding="utf-8")
+    monkeypatch.setattr(panel, "IDENTITY_HMAC_KEY_PATH", str(key_file))
+    seen_scripts = []
+
+    def fake_ssh(speaker, cmd, stdin_bytes=None, timeout=20):
+        if "===USER_ID===" in cmd:
+            return 0, "===BRIDGE_VER===\n0.8.2-id3\n===USER_ID===\n" + json.dumps({"enabled": True, "profiles": []}), ""
+        seen_scripts.append(cmd)
+        return 0, "SYNC_VERIFIED\n", ""
+
+    monkeypatch.setattr(panel, "_identity_ssh_run", fake_ssh)
+    ok_s, _ = panel.sync_speaker_identity({"id": "mini3-cabinet", "host": "192.168.100.235", "port": 2222}, enable=True)
+    assert ok_s is True
+    sc = seen_scripts[0]
+    assert "set +x" in sc
+    assert '[ ! -L "$BASE/runtime.env" ]' in sc
+    assert '[ ! -L "$BASE/user_identity.json" ]' in sc
+    assert "else rm -f \"$BASE/user_identity.json\"; fi;" in sc
+    assert sc.index("rollback(){") < sc.index("mv -f \"$UI_TMP\"")
+    assert "grep -Eq" in sc

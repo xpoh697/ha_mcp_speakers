@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.parse
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -27,8 +29,22 @@ CUSTOM_MODELS_FILE = "/data/custom_models.json"
 INTERNAL_API_TOKEN_PATH = os.environ.get("INTERNAL_API_TOKEN_PATH", "/data/internal-api.token")
 IDENTITY_HMAC_KEY_PATH = os.environ.get("IDENTITY_HMAC_KEY_PATH", "/data/identity-hmac.key")
 IDENTITY_MAP_PATH = os.environ.get("IDENTITY_MAP_PATH", "/data/identity_map.json")
+KNOWN_HOSTS_PATH = os.environ.get("SSH_KNOWN_HOSTS_PATH", "/data/known_hosts")
 _INTERNAL_TOKEN_ENFORCED = False
 _speakers_lock = threading.Lock()
+_identity_map_lock = threading.Lock()
+_speaker_sync_locks_guard = threading.Lock()
+_speaker_sync_locks = {}
+_MCP_USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_SPEAKER_ID_RE = re.compile(r"^[a-z0-9_-]{1,48}$")
+_HEX_SECRET_RE = re.compile(r"^[0-9a-fA-F]{32,256}$")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_MAX_SSH_OUTPUT_BYTES = 262144
+_RAW_BIO_KEYS = frozenset({
+    "person_id", "pers_id", "yandex_uid", "scoring_user_id",
+    "puid", "uid", "origin_device_id", "voiceprint",
+})
 ALLOWED_MUSIC_PROVIDERS = ("yandex_music", "music_assistant")
 WAVE_MCP_TOOLS = ("ma_play", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist")
 _MA_PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
@@ -436,6 +452,497 @@ def ssh_run(speaker, cmd, stdin_data=None, timeout=15):
         return 1, "", str(e)
 
 
+def _get_speaker_sync_lock(speaker_id):
+    with _speaker_sync_locks_guard:
+        lk = _speaker_sync_locks.get(speaker_id)
+        if lk is None:
+            lk = threading.Lock()
+            _speaker_sync_locks[speaker_id] = lk
+        return lk
+
+
+def _validate_ssh_target(host, port=2222, user="root"):
+    h = str(host or "").strip()
+    u = str(user or "root").strip()
+    if not h or h.startswith("-"):
+        raise ValueError("Недопустимый host")
+    is_ip = False
+    try:
+        ipaddress.ip_address(h)
+        is_ip = True
+    except ValueError:
+        pass
+    if not is_ip and not _SSH_HOST_RE.fullmatch(h):
+        raise ValueError("Недопустимый host")
+    if not _SSH_USER_RE.fullmatch(u):
+        raise ValueError("Недопустимый user")
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        raise ValueError("Недопустимый port")
+    if not (1 <= p <= 65535):
+        raise ValueError("Порт должен быть в диапазоне 1..65535")
+    return h, p, u
+
+
+_warned_no_known_hosts = False
+
+
+def _identity_ssh_opts():
+    global _warned_no_known_hosts
+    if KNOWN_HOSTS_PATH and os.path.isfile(KNOWN_HOSTS_PATH) and not os.path.islink(KNOWN_HOSTS_PATH):
+        return [
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={KNOWN_HOSTS_PATH}",
+            "-o", "ConnectTimeout=5",
+            "-o", "BatchMode=yes",
+            "-o", "LogLevel=ERROR",
+        ]
+    if not _warned_no_known_hosts:
+        _warned_no_known_hosts = True
+        print("[identity_warn] /data/known_hosts not found; SSH falls back to StrictHostKeyChecking=no", flush=True)
+    return list(SSH_OPTS)
+
+
+def _identity_ssh_run(speaker, cmd, stdin_bytes=None, timeout=20):
+    try:
+        host, port, user = _validate_ssh_target(
+            speaker.get("host", ""),
+            speaker.get("port", 2222),
+            speaker.get("user", "root"),
+        )
+    except ValueError:
+        return 2, "", "Invalid SSH target"
+    args = [
+        "ssh",
+        *_identity_ssh_opts(),
+        "-p", str(port),
+        "--",
+        f"{user}@{host}",
+        cmd,
+    ]
+    try:
+        res = subprocess.run(
+            args,
+            input=stdin_bytes,
+            capture_output=True,
+            timeout=timeout,
+        )
+        out = (res.stdout or b"")[:_MAX_SSH_OUTPUT_BYTES].decode("utf-8", errors="replace")
+        err = (res.stderr or b"")[:_MAX_SSH_OUTPUT_BYTES].decode("utf-8", errors="replace")
+        return res.returncode, out, err
+    except subprocess.TimeoutExpired:
+        return 124, "", "SSH timeout"
+    except Exception as exc:
+        return 1, "", type(exc).__name__
+
+
+def _audit_identity_admin(event, **fields):
+    safe = {"event": str(event), "ts": int(time.time())}
+    for k, v in fields.items():
+        if k in _RAW_BIO_KEYS or k in ("secret", "token", "hmac_key", "api_key") or k.endswith(("_secret", "_token", "_key")):
+            continue
+        if k == "mcp_user_id" and v is not None:
+            safe["mcp_user_id_hash"] = hashlib.sha256(str(v).encode("utf-8")).hexdigest()[:8]
+            continue
+        if isinstance(v, (bool, int, float)):
+            safe[k] = v
+        elif v is None:
+            safe[k] = None
+        else:
+            safe[k] = re.sub(r"[\x00-\x1f\x7f]", "", str(v))[:64]
+    print(f"[identity_audit] {json.dumps(safe, ensure_ascii=False)}", flush=True)
+
+
+def _read_hmac_key_hex():
+    try:
+        if os.path.islink(IDENTITY_HMAC_KEY_PATH):
+            return ""
+        with open(IDENTITY_HMAC_KEY_PATH, "r", encoding="utf-8") as f:
+            raw = f.read(1024).strip()
+        return raw if (_HEX_SECRET_RE.fullmatch(raw) and len(raw) % 2 == 0) else ""
+    except Exception:
+        return ""
+
+
+def _load_identity_map_unlocked():
+    try:
+        if os.path.islink(IDENTITY_MAP_PATH):
+            return {}
+        with open(IDENTITY_MAP_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, str) and _MCP_USER_ID_RE.fullmatch(k.strip()):
+                out[k.strip()] = v.strip()
+        return out
+    except Exception:
+        return {}
+
+
+def _save_identity_map_unlocked(mapping):
+    if not isinstance(mapping, dict):
+        raise ValueError("Ожидается объект identity_map")
+    clean = {}
+    for k, v in mapping.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError("Некорректная запись маппинга")
+        uid = k.strip()
+        prof = v.strip()
+        if not _MCP_USER_ID_RE.fullmatch(uid):
+            raise ValueError("Некорректный mcp_user_id (допустимы A-Za-z0-9_- длиной 1–32)")
+        if not prof or len(prof) > 64:
+            raise ValueError("Некорректный профиль")
+        clean[uid] = prof
+    payload = json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
+    if len(payload.encode("utf-8")) > 65536:
+        raise ValueError("identity_map превышает лимит 64 КБ")
+    parent = os.path.dirname(os.path.abspath(IDENTITY_MAP_PATH))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.islink(IDENTITY_MAP_PATH):
+        raise ValueError("Отказ записи в символическую ссылку")
+    fd, tmp_path = tempfile.mkstemp(prefix=".idmap.", suffix=".tmp", dir=parent or ".")
+    try:
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if os.path.islink(IDENTITY_MAP_PATH):
+            raise ValueError("Отказ записи в символическую ссылку")
+        os.replace(tmp_path, IDENTITY_MAP_PATH)
+        if os.name == "posix":
+            os.chmod(IDENTITY_MAP_PATH, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return dict(clean)
+
+
+def load_identity_map():
+    with _identity_map_lock:
+        return _load_identity_map_unlocked()
+
+
+def save_identity_map(mapping):
+    with _identity_map_lock:
+        return _save_identity_map_unlocked(mapping)
+
+
+def upsert_identity_map_entry(uid, profile):
+    with _identity_map_lock:
+        cur = _load_identity_map_unlocked()
+        cur[uid] = profile
+        return _save_identity_map_unlocked(cur)
+
+
+def delete_identity_map_entry(uid):
+    with _identity_map_lock:
+        cur = _load_identity_map_unlocked()
+        if uid not in cur:
+            return None
+        cur.pop(uid, None)
+        return _save_identity_map_unlocked(cur)
+
+
+def _strip_raw_bio_from_profiles(profiles_raw):
+    safe_profiles = []
+    if not isinstance(profiles_raw, list):
+        return safe_profiles
+    for p in profiles_raw[:32]:
+        if not isinstance(p, dict):
+            continue
+        has_bio = any(bool(str(p.get(k) or "").strip()) for k in ("person_id", "pers_id", "yandex_uid", "scoring_user_id"))
+        safe_profiles.append({
+            "name": _sanitize_prompt_label(p.get("name") or "", 64),
+            "profile": _sanitize_prompt_label(p.get("profile") or "", 64),
+            "mcp_user_id": str(p.get("mcp_user_id") or "").strip() if _MCP_USER_ID_RE.fullmatch(str(p.get("mcp_user_id") or "").strip()) else "",
+            "has_biometry": has_bio,
+        })
+    return safe_profiles
+
+
+def read_speaker_identity_safe(speaker):
+    """Read bridge version and sanitized user_identity metadata from a speaker.
+
+    Never reads runtime.env and never returns raw biometric IDs (allowlist only).
+    """
+    base = {
+        "id": speaker["id"],
+        "name": speaker.get("name", speaker["id"]),
+        "host": speaker.get("host", ""),
+        "port": speaker.get("port", 2222),
+        "music_provider": speaker.get("music_provider", "yandex_music"),
+        "online": False,
+        "bridge_version": "",
+        "identity_capable": False,
+        "user_identity_present": False,
+        "enabled": False,
+        "forward_mcp_headers": False,
+        "forward_mcp_servers": [],
+        "mcp_identity_secret_env": "",
+        "speaker_id": "",
+        "profiles": [],
+        "error": "",
+    }
+    cmd = (
+        "echo '===BRIDGE_VER==='; /data/opt/quasar-bridge/app/bin/quasar-bridge -v 2>/dev/null || echo ''; "
+        "echo '===USER_ID_EXISTS==='; [ -f /data/opt/quasar-bridge/user_identity.json ] && echo 'YES' || echo 'NO'; "
+        "echo '===USER_ID==='; cat /data/opt/quasar-bridge/user_identity.json 2>/dev/null || echo ''"
+    )
+    rc, out, err = _identity_ssh_run(speaker, cmd, timeout=6)
+    if rc != 0 and "===BRIDGE_VER===" not in out:
+        base["error"] = "SSH недоступен"
+        return base
+    base["online"] = True
+    try:
+        after_ver = out.split("===BRIDGE_VER===", 1)[1]
+        ver_raw, rest = after_ver.split("===USER_ID_EXISTS===", 1)
+        exists_raw, ui_raw = rest.split("===USER_ID===", 1)
+    except ValueError:
+        base["error"] = "Неожиданный ответ колонки"
+        return base
+    bver = ver_raw.strip().splitlines()[0].strip() if ver_raw.strip() else ""
+    base["bridge_version"] = _sanitize_prompt_label(bver, 64)
+    base["identity_capable"] = _supports_identity_forwarding(bver)
+    exists = exists_raw.strip() == "YES"
+    base["user_identity_present"] = exists
+    if not exists or not ui_raw.strip():
+        return base
+    try:
+        ui = json.loads(ui_raw)
+    except Exception:
+        base["error"] = "user_identity.json повреждён"
+        return base
+    if not isinstance(ui, dict):
+        base["error"] = "user_identity.json некорректен"
+        return base
+    raw_srvs = ui.get("forward_mcp_servers")
+    safe_srvs = [str(x).strip() for x in raw_srvs if isinstance(x, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,19}", str(x).strip())] if isinstance(raw_srvs, list) else []
+    raw_sid = str(ui.get("speaker_id") or "").strip()
+    raw_env = str(ui.get("mcp_identity_secret_env") or "").strip()
+    base["enabled"] = bool(ui.get("enabled", False))
+    base["forward_mcp_headers"] = bool(ui.get("forward_mcp_headers", False))
+    base["forward_mcp_servers"] = safe_srvs[:16]
+    base["mcp_identity_secret_env"] = raw_env if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", raw_env) else ""
+    base["speaker_id"] = raw_sid if _SPEAKER_ID_RE.fullmatch(raw_sid) else ""
+    base["profiles"] = _strip_raw_bio_from_profiles(ui.get("profiles"))
+    return base
+
+
+def _merge_profile_mcp_ids(profiles, profile_mcp_ids):
+    if not profile_mcp_ids:
+        return
+    if not isinstance(profile_mcp_ids, dict):
+        raise ValueError("Ожидается объект profile_mcp_ids")
+    clean_map = {}
+    for k, v in profile_mcp_ids.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError("Некорректная запись profile_mcp_ids")
+        kk = k.strip()
+        vv = v.strip()
+        if vv and not _MCP_USER_ID_RE.fullmatch(vv):
+            raise ValueError("Некорректный mcp_user_id")
+        if kk:
+            clean_map[kk] = vv
+    for p in profiles:
+        if not isinstance(p, dict):
+            continue
+        pname = str(p.get("name") or "").strip()
+        pprof = str(p.get("profile") or "").strip()
+        puid = str(p.get("mcp_user_id") or "").strip()
+        new_uid = None
+        if pname and pname in clean_map:
+            new_uid = clean_map[pname]
+        elif pprof and pprof in clean_map:
+            new_uid = clean_map[pprof]
+        elif puid and puid in clean_map:
+            new_uid = clean_map[puid]
+        if new_uid is not None:
+            if new_uid:
+                p["mcp_user_id"] = new_uid
+            else:
+                p.pop("mcp_user_id", None)
+
+
+def sync_speaker_identity(speaker, enable=True, profile_mcp_ids=None):
+    """Atomically sync HMAC key (via stdin only, never argv/read-back) and toggle forward_mcp_headers.
+
+    Preserves all raw biometric IDs intact, verifies Bridge healthy and diagnostics/api/status
+    after restart, removes .id_sync.bak on success, and rolls back both files on failure.
+    """
+    lock = _get_speaker_sync_lock(speaker["id"])
+    if not lock.acquire(blocking=False):
+        return False, {"ok": False, "status": "busy", "error": "Синхронизация этой колонки уже выполняется"}
+    try:
+        secret_hex = ""
+        if enable:
+            secret_hex = _read_hmac_key_hex()
+            if not secret_hex:
+                return False, {"ok": False, "status": "hmac_key_missing", "error": "HMAC-ключ аддона отсутствует или некорректен"}
+
+        rc, out, _ = _identity_ssh_run(
+            speaker,
+            "echo '===BRIDGE_VER==='; /data/opt/quasar-bridge/app/bin/quasar-bridge -v 2>/dev/null || echo ''; "
+            "echo '===USER_ID==='; cat /data/opt/quasar-bridge/user_identity.json 2>/dev/null || echo ''",
+            timeout=10,
+        )
+        if rc != 0 and "===BRIDGE_VER===" not in out:
+            return False, {"ok": False, "status": "ssh_error", "error": "SSH недоступен"}
+        try:
+            ver_part, ui_raw = out.split("===BRIDGE_VER===", 1)[1].split("===USER_ID===", 1)
+        except ValueError:
+            return False, {"ok": False, "status": "bad_response", "error": "Неожиданный ответ колонки"}
+
+        bver = ver_part.strip().splitlines()[0].strip() if ver_part.strip() else ""
+        if enable and not _supports_identity_forwarding(bver):
+            return False, {
+                "ok": False,
+                "status": "unsupported_version",
+                "bridge_version": _sanitize_prompt_label(bver, 64),
+                "error": "Требуется quasar-bridge 0.8.2-id3+",
+            }
+        if not ui_raw.strip():
+            return False, {"ok": False, "status": "user_identity_missing", "error": "На колонке не найден user_identity.json"}
+        try:
+            ui = json.loads(ui_raw)
+        except Exception:
+            return False, {"ok": False, "status": "user_identity_invalid", "error": "user_identity.json повреждён"}
+        if not isinstance(ui, dict):
+            return False, {"ok": False, "status": "user_identity_invalid", "error": "user_identity.json некорректен"}
+
+        orig_profiles = ui.get("profiles") if isinstance(ui.get("profiles"), list) else []
+        raw_before = [{k: p.get(k) for k in _RAW_BIO_KEYS if isinstance(p, dict) and k in p} for p in orig_profiles]
+
+        updated = json.loads(json.dumps(ui))
+        if enable:
+            updated["forward_mcp_headers"] = True
+            srvs = updated.get("forward_mcp_servers")
+            merged_srvs = []
+            if isinstance(srvs, list):
+                for sv in srvs:
+                    s_clean = str(sv).strip()
+                    if re.fullmatch(r"[a-z][a-z0-9_-]{0,19}", s_clean) and s_clean not in merged_srvs:
+                        merged_srvs.append(s_clean)
+            if "home" not in merged_srvs:
+                merged_srvs.append("home")
+            updated["forward_mcp_servers"] = merged_srvs
+            updated["mcp_identity_secret_env"] = "QUASAR_MCP_IDENTITY_SECRET"
+            existing_sid = str(updated.get("speaker_id") or "").strip()
+            if not _SPEAKER_ID_RE.fullmatch(existing_sid):
+                cand_sid = re.sub(r"[^a-z0-9_-]+", "-", str(speaker["id"]).lower()).strip("-")[:48]
+                if not _SPEAKER_ID_RE.fullmatch(cand_sid):
+                    return False, {"ok": False, "status": "invalid_speaker_id", "error": "Недопустимый speaker_id"}
+                updated["speaker_id"] = cand_sid
+            if profile_mcp_ids is not None:
+                _merge_profile_mcp_ids(updated.setdefault("profiles", []), profile_mcp_ids)
+        else:
+            updated["forward_mcp_headers"] = False
+
+        new_profiles = updated.get("profiles") if isinstance(updated.get("profiles"), list) else []
+        raw_after = [{k: p.get(k) for k in _RAW_BIO_KEYS if isinstance(p, dict) and k in p} for p in new_profiles]
+        if raw_before != raw_after:
+            return False, {"ok": False, "status": "integrity_error", "error": "Проверка целостности биометрии не пройдена"}
+
+        expect_fwd = "true" if enable else "false"
+        new_ui_json = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+        stdin_payload = f"{secret_hex}\n{new_ui_json}".encode("utf-8")
+
+        remote_script = (
+            "set +x; set -eu; umask 077; "
+            "BASE=/data/opt/quasar-bridge; "
+            "[ ! -L \"$BASE/user_identity.json\" ] || { echo 'SYMLINK_REFUSED'; exit 1; }; "
+            "[ ! -L \"$BASE/runtime.env\" ] || { echo 'SYMLINK_REFUSED'; exit 1; }; "
+            "CR=\"$(printf '\\r')\"; "
+            "UI_TMP=\"$(mktemp \"$BASE/.ui.XXXXXX\")\"; "
+            "ENV_TMP=\"\"; "
+            "HAD_UI=0; HAD_ENV=0; ENV_TOUCHED=0; "
+            "cleanup(){ [ -n \"${UI_TMP:-}\" ] && rm -f \"$UI_TMP\"; [ -n \"${ENV_TMP:-}\" ] && rm -f \"$ENV_TMP\"; }; "
+            "trap cleanup EXIT; "
+            "rollback(){ "
+            "  if [ \"$HAD_UI\" -eq 1 ] && [ -f \"$BASE/user_identity.json.id_sync.bak\" ]; then mv -f \"$BASE/user_identity.json.id_sync.bak\" \"$BASE/user_identity.json\"; "
+            "  else rm -f \"$BASE/user_identity.json\"; fi; "
+            "  if [ \"$ENV_TOUCHED\" -eq 1 ]; then "
+            "    if [ \"$HAD_ENV\" -eq 1 ] && [ -f \"$BASE/runtime.env.id_sync.bak\" ]; then mv -f \"$BASE/runtime.env.id_sync.bak\" \"$BASE/runtime.env\"; "
+            "    else rm -f \"$BASE/runtime.env\"; fi; "
+            "  fi; "
+            "  sh \"$BASE/app/control.sh\" restart >/dev/null 2>&1 || true; "
+            "}; "
+            "IFS= read -r SECRET; "
+            "SECRET=\"${SECRET%$CR}\"; "
+            "cat > \"$UI_TMP\"; "
+            "[ -s \"$UI_TMP\" ] || { echo 'EMPTY_UI'; exit 1; }; "
+            "chmod 0600 \"$UI_TMP\"; "
+            "[ -f \"$BASE/user_identity.json\" ] && { cp -fp \"$BASE/user_identity.json\" \"$BASE/user_identity.json.id_sync.bak\"; HAD_UI=1; }; "
+            "mv -f \"$UI_TMP\" \"$BASE/user_identity.json\" || { rollback; echo 'MV_UI_FAILED'; exit 1; }; "
+            "UI_TMP=\"\"; "
+            "if [ -n \"$SECRET\" ]; then "
+            "  case \"$SECRET\" in *[!0-9a-fA-F]*) rollback; echo 'BAD_SECRET'; unset SECRET; exit 1;; esac; "
+            "  [ \"${#SECRET}\" -ge 32 ] || { rollback; echo 'BAD_SECRET'; unset SECRET; exit 1; }; "
+            "  ENV_TMP=\"$(mktemp \"$BASE/.env.XXXXXX\")\"; "
+            "  if [ -f \"$BASE/runtime.env\" ]; then "
+            "    cp -fp \"$BASE/runtime.env\" \"$BASE/runtime.env.id_sync.bak\"; HAD_ENV=1; "
+            "    while IFS= read -r line || [ -n \"$line\" ]; do "
+            "      line=\"${line%$CR}\"; "
+            "      trimmed=\"${line#\"${line%%[![:space:]]*}\"}\"; "
+            "      case \"$trimmed\" in "
+            "        QUASAR_MCP_IDENTITY_SECRET=*) continue ;; "
+            "        export[[:space:]]*) "
+            "          rest=\"${trimmed#export}\"; "
+            "          rest=\"${rest#\"${rest%%[![:space:]]*}\"}\"; "
+            "          case \"$rest\" in QUASAR_MCP_IDENTITY_SECRET=*) continue ;; esac ;; "
+            "      esac; "
+            "      printf '%s\\n' \"$line\"; "
+            "    done < \"$BASE/runtime.env\" > \"$ENV_TMP\"; "
+            "  fi; "
+            "  printf 'QUASAR_MCP_IDENTITY_SECRET=%s\\n' \"$SECRET\" >> \"$ENV_TMP\"; "
+            "  unset SECRET; "
+            "  chmod 0600 \"$ENV_TMP\"; "
+            "  mv -f \"$ENV_TMP\" \"$BASE/runtime.env\" || { rollback; echo 'MV_ENV_FAILED'; exit 1; }; "
+            "  ENV_TMP=\"\"; ENV_TOUCHED=1; "
+            "fi; "
+            "unset SECRET; "
+            "RESTART_OUT=\"$(sh \"$BASE/app/control.sh\" restart 2>&1)\" || { rollback; echo 'RESTART_FAILED'; exit 1; }; "
+            "printf '%s\\n' \"$RESTART_OUT\" | grep -q 'Bridge healthy' || { rollback; echo 'HEALTH_FAILED'; exit 1; }; "
+            "DIAG=\"\"; "
+            "if command -v wget >/dev/null 2>&1; then DIAG=\"$(wget -qO- -T 5 http://127.0.0.1:2704/diagnostics/api/status 2>/dev/null || true)\"; "
+            "elif command -v curl >/dev/null 2>&1; then DIAG=\"$(curl -sf --max-time 5 http://127.0.0.1:2704/diagnostics/api/status 2>/dev/null || true)\"; fi; "
+            f"printf '%s' \"$DIAG\" | grep -Eq '\"forward_mcp_headers\"[[:space:]]*:[[:space:]]*{expect_fwd}([^a-z]|$)' || {{ rollback; echo 'DIAG_VERIFY_FAILED'; exit 1; }}; "
+            "rm -f \"$BASE/user_identity.json.id_sync.bak\" \"$BASE/runtime.env.id_sync.bak\"; "
+            "echo 'SYNC_VERIFIED'"
+        )
+        rc2, out2, _ = _identity_ssh_run(speaker, remote_script, stdin_bytes=stdin_payload, timeout=50)
+        if rc2 != 0 or "SYNC_VERIFIED" not in out2:
+            code = "sync_failed"
+            for marker in ("SYMLINK_REFUSED", "MV_UI_FAILED", "MV_ENV_FAILED", "RESTART_FAILED", "HEALTH_FAILED", "DIAG_VERIFY_FAILED", "EMPTY_UI", "BAD_SECRET"):
+                if marker in out2:
+                    code = marker.lower()
+                    break
+            _audit_identity_admin("speaker_sync_failed", speaker_id=speaker["id"], enable=enable, status=code)
+            return False, {"ok": False, "status": code, "error": f"Синхронизация не подтверждена (изменения откачены): {code}"}
+
+        _audit_identity_admin("speaker_sync_ok", speaker_id=speaker["id"], enable=enable, bridge_version=bver)
+        return True, {
+            "ok": True,
+            "status": "ok",
+            "id": speaker["id"],
+            "speaker_id": updated.get("speaker_id", ""),
+            "bridge_version": _sanitize_prompt_label(bver, 64),
+            "forward_mcp_headers": bool(enable),
+            "forward_mcp_servers": list(updated.get("forward_mcp_servers") or []),
+            "profiles_count": len(new_profiles),
+        }
+    finally:
+        lock.release()
+
+
 def parse_env(text):
     data = {}
     for line in text.splitlines():
@@ -801,6 +1308,7 @@ HTML_PAGE = """<!doctype html>
   <div class="tabs">
     <button class="tab-btn active" id="tabBtnSpeakers" onclick="switchTab('speakers')">Колонки</button>
     <button class="tab-btn" id="tabBtnWave" onclick="switchTab('wave')">Моя волна</button>
+    <button class="tab-btn" id="tabBtnIdentity" onclick="switchTab('identity')">Идентификация</button>
   </div>
 
   <div id="tabSpeakers" class="grid">
@@ -1012,6 +1520,78 @@ HTML_PAGE = """<!doctype html>
           <button onclick="waveClearToken()">Очистить MA Token</button>
           <button onclick="waveClearLfm()">Очистить Last.fm Key</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="tabIdentity" style="display:none">
+    <div id="idToast" class="toast" style="margin-bottom:12px"></div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="status-bar" style="justify-content:space-between">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <strong style="font-size:15px">Сопоставление профилей</strong>
+          <span class="status-pill" id="idHmacPill">HMAC: —</span>
+          <span class="status-pill" id="idMapCountPill">Связей: 0</span>
+        </div>
+        <button onclick="idRefreshAll()">↻ Обновить</button>
+      </div>
+      <div class="hint" style="margin-bottom:10px">
+        Неопознанный голос, низкая уверенность или неизвестный <code>mcp_user_id</code> всегда используют профиль <strong>«Дом»</strong>.
+      </div>
+      <div id="idMapList"></div>
+      <div class="row" style="margin-top:12px;align-items:end">
+        <div>
+          <label>mcp_user_id (из колонки, A-Za-z0-9_-)</label>
+          <input id="idNewUid" placeholder="например: u_vitaly">
+        </div>
+        <div>
+          <label>Локальный профиль</label>
+          <select id="idNewProfile"></select>
+        </div>
+      </div>
+      <div class="btn-row" style="margin-top:10px">
+        <button class="primary" onclick="idSaveMapEntry()">+ Сохранить связь</button>
+      </div>
+      <div class="add-box">
+        <div class="section-title">Пользователи Music Assistant</div>
+        <div id="idMaUsersBox" class="hint">Загрузка...</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="status-bar" style="justify-content:space-between">
+        <strong style="font-size:15px">Колонки: ключ HMAC и проброс личности</strong>
+        <button onclick="idLoadSpeakers()">↻ Опросить колонки</button>
+      </div>
+      <div class="hint" style="margin-bottom:10px">
+        Сырые биометрические ID и HMAC-ключ не передаются в браузер. Ключ обновляется через SSH stdin.
+        Синхронизация доступна только для <code>quasar-bridge 0.8.2-id3+</code>.
+        Отключение проброса выключает заголовки, но оставляет HMAC-ключ на колонке для повторного включения.
+      </div>
+      <div id="idSpeakersList" class="hint">Нажмите «Опросить колонки» для загрузки статуса.</div>
+    </div>
+
+    <div class="card">
+      <div class="status-bar" style="justify-content:space-between">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <strong style="font-size:15px">Токены пользователей Music Assistant (LLAT)</strong>
+          <span class="status-pill" id="idTokOriginPill">Origin: —</span>
+          <span class="status-pill warn" id="idTokTlsWarn" style="display:none">HTTP без TLS</span>
+        </div>
+      </div>
+      <div class="hint" style="margin-bottom:8px">
+        Значения токенов никогда не возвращаются из сервера. Пустое поле при сохранении оставляет текущий токен без изменений.
+        Origin жёстко привязан к адресу Music Assistant из вкладки «Моя волна».
+      </div>
+      <div id="idTokMismatchWarn" class="toast err" style="margin-bottom:10px;display:none">
+        Origin в файле токенов не совпадает с текущим адресом Music Assistant — сохраните токены заново.
+      </div>
+      <label>Origin Music Assistant</label>
+      <input id="idTokOrigin" readonly>
+      <div id="idMaTokensList" style="margin-top:10px"></div>
+      <div class="btn-row">
+        <button class="primary" onclick="idSaveMaTokens()">💾 Сохранить токены</button>
       </div>
     </div>
   </div>
@@ -1367,20 +1947,422 @@ function switchTab(tab) {
   activeTab = tab;
   document.getElementById('tabSpeakers').style.display = tab === 'speakers' ? 'grid' : 'none';
   document.getElementById('tabWave').style.display = tab === 'wave' ? 'block' : 'none';
+  document.getElementById('tabIdentity').style.display = tab === 'identity' ? 'block' : 'none';
   document.getElementById('tabBtnSpeakers').className = 'tab-btn' + (tab === 'speakers' ? ' active' : '');
   document.getElementById('tabBtnWave').className = 'tab-btn' + (tab === 'wave' ? ' active' : '');
+  document.getElementById('tabBtnIdentity').className = 'tab-btn' + (tab === 'identity' ? ' active' : '');
   if (tab === 'wave') {
     waveRefresh();
   } else {
     stopWavePolling();
     if (waveState.abortCtrl) { waveState.abortCtrl.abort(); waveState.abortCtrl = null; }
     waveState.refreshInFlight = false;
+    if (tab === 'identity') {
+      idRefreshAll();
+    }
   }
 }
 
 function refreshCurrentTab() {
   if (activeTab === 'wave') waveRefresh();
+  else if (activeTab === 'identity') idRefreshAll();
   else refreshAll();
+}
+
+let idState = {
+  profiles: [],
+  identityMap: {},
+  maUsers: null,
+  maTokens: null,
+  speakers: [],
+};
+
+function idToast(msg, ok=true) {
+  const el = document.getElementById('idToast');
+  el.textContent = msg;
+  el.className = 'toast ' + (ok ? 'ok' : 'err');
+}
+
+function idFillProfileSelect(selected) {
+  const sel = document.getElementById('idNewProfile');
+  clearChildren(sel);
+  (idState.profiles || []).forEach(name => {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  });
+  if (selected && (idState.profiles || []).includes(selected)) sel.value = selected;
+}
+
+function idRenderMap() {
+  const box = document.getElementById('idMapList');
+  clearChildren(box);
+  const entries = Object.entries(idState.identityMap || {});
+  document.getElementById('idMapCountPill').textContent = `Связей: ${entries.length}`;
+  if (!entries.length) {
+    const h = document.createElement('div');
+    h.className = 'hint';
+    h.textContent = 'Связи пока не настроены — все голосовые запросы идут как «Дом».';
+    box.appendChild(h);
+    return;
+  }
+  entries.forEach(([uid, prof]) => {
+    const row = document.createElement('div');
+    row.className = 'pl-item';
+    const txt = document.createElement('div');
+    txt.style.fontSize = '13px';
+    txt.textContent = `${uid} → ${prof}`;
+    const del = document.createElement('button');
+    del.className = 'danger';
+    del.textContent = 'Удалить';
+    del.style.padding = '4px 10px';
+    del.addEventListener('click', () => idDeleteMapEntry(uid));
+    row.appendChild(txt);
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+function idRenderMaUsers() {
+  const box = document.getElementById('idMaUsersBox');
+  clearChildren(box);
+  const mu = idState.maUsers || {};
+  if (!mu.available) {
+    box.className = 'hint';
+    box.textContent = `Автозагрузка пользователей MA недоступна (${mu.status || 'не поддерживается'}) — настройте соответствие вручную по именам профилей и токенам ниже.`;
+    return;
+  }
+  const users = mu.users || [];
+  if (!users.length) {
+    box.className = 'hint';
+    box.textContent = 'Music Assistant вернул пустой список пользователей.';
+    return;
+  }
+  box.className = '';
+  users.forEach(u => {
+    const chip = document.createElement('span');
+    chip.className = 'status-pill';
+    chip.style.marginRight = '6px';
+    chip.style.marginBottom = '6px';
+    chip.style.display = 'inline-block';
+    const label = u.display_name || u.username || u.user_id || '?';
+    chip.textContent = u.role ? `${label} (${u.role})` : label;
+    box.appendChild(chip);
+  });
+}
+
+function idRenderMaTokens() {
+  const info = idState.maTokens || {};
+  const originEl = document.getElementById('idTokOrigin');
+  originEl.value = info.origin || '';
+  const pill = document.getElementById('idTokOriginPill');
+  pill.textContent = info.origin ? `Origin: ${info.origin}` : 'Origin: не задан';
+  pill.className = 'status-pill ' + (info.origin_matches || info.status === 'missing' ? 'ok' : 'warn');
+  document.getElementById('idTokTlsWarn').style.display = (info.origin && !info.tls_transport) ? 'inline-block' : 'none';
+  document.getElementById('idTokMismatchWarn').style.display = (info.file_origin && !info.origin_matches) ? 'block' : 'none';
+
+  const box = document.getElementById('idMaTokensList');
+  clearChildren(box);
+  const flags = info.configured_profiles || {};
+  (idState.profiles || []).forEach(name => {
+    const row = document.createElement('div');
+    row.className = 'pl-item';
+    row.style.flexWrap = 'wrap';
+    const left = document.createElement('div');
+    left.style.minWidth = '170px';
+    const title = document.createElement('div');
+    title.style.fontWeight = '600';
+    title.style.fontSize = '13px';
+    title.textContent = name === 'Дом' ? 'Дом (fallback)' : name;
+    const status = document.createElement('span');
+    const configured = !!flags[name];
+    status.className = 'status-pill ' + (configured ? 'ok' : 'warn');
+    status.style.fontSize = '11px';
+    status.style.display = 'inline-block';
+    status.style.marginTop = '4px';
+    status.textContent = configured ? 'настроен' : 'shared_fallback';
+    left.appendChild(title);
+    left.appendChild(status);
+
+    const inp = document.createElement('input');
+    inp.type = 'password';
+    inp.autocomplete = 'new-password';
+    inp.placeholder = configured ? 'Оставьте пустым, чтобы не менять' : 'Вставьте LLAT пользователя MA';
+    inp.style.flex = '1';
+    inp.style.minWidth = '200px';
+    inp.dataset.profile = name;
+    inp.className = 'id-ma-tok-input';
+
+    const btns = document.createElement('div');
+    btns.style.display = 'flex';
+    btns.style.gap = '6px';
+    const testBtn = document.createElement('button');
+    testBtn.textContent = 'Проверить';
+    testBtn.disabled = !configured;
+    testBtn.addEventListener('click', () => idTestMaToken(name));
+    const delBtn = document.createElement('button');
+    delBtn.className = 'danger';
+    delBtn.textContent = 'Удалить';
+    delBtn.disabled = !configured;
+    delBtn.addEventListener('click', () => idDeleteMaToken(name));
+    btns.appendChild(testBtn);
+    btns.appendChild(delBtn);
+
+    row.appendChild(left);
+    row.appendChild(inp);
+    row.appendChild(btns);
+    box.appendChild(row);
+  });
+}
+
+function idRenderSpeakers() {
+  const box = document.getElementById('idSpeakersList');
+  clearChildren(box);
+  const list = idState.speakers || [];
+  if (!list.length) {
+    box.className = 'hint';
+    box.textContent = 'Нет данных — нажмите «Опросить колонки».';
+    return;
+  }
+  box.className = '';
+  list.forEach(sp => {
+    const card = document.createElement('div');
+    card.className = 'now-playing';
+    const hdr = document.createElement('div');
+    hdr.className = 'status-bar';
+    hdr.style.justifyContent = 'space-between';
+    const left = document.createElement('div');
+    left.style.display = 'flex';
+    left.style.flexWrap = 'wrap';
+    left.style.gap = '6px';
+    left.style.alignItems = 'center';
+    const nm = document.createElement('strong');
+    nm.textContent = sp.name;
+    left.appendChild(nm);
+    const meta = document.createElement('span');
+    meta.className = 'hint';
+    meta.style.margin = '0';
+    meta.textContent = `${sp.host}:${sp.port}`;
+    left.appendChild(meta);
+    const verPill = document.createElement('span');
+    verPill.className = 'status-pill ' + (sp.online ? (sp.identity_capable ? 'ok' : 'warn') : 'err');
+    verPill.textContent = sp.online ? (sp.bridge_version || 'версия?') : 'офлайн';
+    left.appendChild(verPill);
+    if (sp.online) {
+      const fwdPill = document.createElement('span');
+      fwdPill.className = 'status-pill ' + (sp.forward_mcp_headers ? 'ok' : '');
+      fwdPill.textContent = sp.forward_mcp_headers ? 'проброс: ВКЛ' : 'проброс: ВЫКЛ';
+      left.appendChild(fwdPill);
+    }
+    hdr.appendChild(left);
+    card.appendChild(hdr);
+
+    if (!sp.online) {
+      const err = document.createElement('div');
+      err.className = 'hint';
+      err.textContent = sp.error || 'SSH недоступен';
+      card.appendChild(err);
+      box.appendChild(card);
+      return;
+    }
+
+    const uidInputs = [];
+    const profs = sp.profiles || [];
+    if (!profs.length) {
+      const h = document.createElement('div');
+      h.className = 'hint';
+      h.textContent = sp.user_identity_present ? 'В user_identity.json нет профилей.' : 'На колонке нет user_identity.json.';
+      card.appendChild(h);
+    } else {
+      profs.forEach(p => {
+        const pr = document.createElement('div');
+        pr.className = 'pl-item';
+        const plabel = document.createElement('div');
+        plabel.style.fontSize = '13px';
+        plabel.style.flex = '1';
+        plabel.textContent = `${p.name || p.profile || 'профиль'} (${p.has_biometry ? 'биометрия есть' : 'без биометрии'})`;
+        const uinp = document.createElement('input');
+        uinp.placeholder = 'mcp_user_id (напр. u_vitaly)';
+        uinp.value = p.mcp_user_id || '';
+        uinp.style.maxWidth = '200px';
+        uinp.disabled = !sp.identity_capable;
+        uidInputs.push({key: p.name || p.profile || p.mcp_user_id || '', inp: uinp});
+        pr.appendChild(plabel);
+        pr.appendChild(uinp);
+        card.appendChild(pr);
+      });
+    }
+
+    const btnRow = document.createElement('div');
+    btnRow.className = 'btn-row';
+    btnRow.style.marginTop = '10px';
+    if (sp.identity_capable && sp.user_identity_present) {
+      const syncBtn = document.createElement('button');
+      syncBtn.className = 'primary';
+      syncBtn.textContent = 'Синхронизировать ключ и включить проброс';
+      syncBtn.addEventListener('click', () => {
+        const overrides = {};
+        uidInputs.forEach(x => { if (x.key) overrides[x.key] = x.inp.value.trim(); });
+        idSyncSpeaker(sp.id, overrides);
+      });
+      const disBtn = document.createElement('button');
+      disBtn.className = 'danger';
+      disBtn.textContent = 'Отключить проброс';
+      disBtn.addEventListener('click', () => idDisableSpeaker(sp.id));
+      btnRow.appendChild(syncBtn);
+      btnRow.appendChild(disBtn);
+    } else if (!sp.identity_capable) {
+      const note = document.createElement('span');
+      note.className = 'hint';
+      note.textContent = 'Для синхронизации ключа обновите quasar-bridge на колонке до 0.8.2-id3+.';
+      btnRow.appendChild(note);
+    }
+    card.appendChild(btnRow);
+    box.appendChild(card);
+  });
+}
+
+async function idRefreshAll() {
+  try {
+    const data = await api('/api/identity/overview');
+    idState.profiles = data.profiles || [];
+    idState.identityMap = data.identity_map || {};
+    idState.maUsers = data.ma_users || {available: false, users: []};
+    idState.maTokens = data.ma_tokens || {};
+    const hp = document.getElementById('idHmacPill');
+    hp.textContent = data.hmac_key_present ? 'HMAC: есть' : 'HMAC: отсутствует';
+    hp.className = 'status-pill ' + (data.hmac_key_present ? 'ok' : 'err');
+    idFillProfileSelect();
+    idRenderMap();
+    idRenderMaUsers();
+    idRenderMaTokens();
+  } catch (e) {
+    idToast(e.message, false);
+  }
+}
+
+async function idSaveMapEntry() {
+  const uid = document.getElementById('idNewUid').value.trim();
+  const prof = document.getElementById('idNewProfile').value;
+  if (!uid || !prof) { idToast('Укажите mcp_user_id и профиль', false); return; }
+  try {
+    await api('/api/identity/map', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mcp_user_id: uid, profile: prof})
+    });
+    document.getElementById('idNewUid').value = '';
+    idToast('Связь сохранена', true);
+    await idRefreshAll();
+  } catch (e) {
+    idToast(e.message, false);
+  }
+}
+
+async function idDeleteMapEntry(uid) {
+  try {
+    await api('/api/identity/map/' + encodeURIComponent(uid), {method: 'DELETE'});
+    idToast('Связь удалена', true);
+    await idRefreshAll();
+  } catch (e) {
+    idToast(e.message, false);
+  }
+}
+
+async function idLoadSpeakers() {
+  try {
+    idToast('Опрашиваю колонки...', true);
+    const data = await api('/api/identity/speakers');
+    idState.speakers = data.speakers || [];
+    idRenderSpeakers();
+    idToast(`Опрошено колонок: ${idState.speakers.length}`, true);
+  } catch (e) {
+    idToast(e.message, false);
+  }
+}
+
+async function idSyncSpeaker(speakerId, profileMcpIds) {
+  try {
+    idToast('Синхронизирую ключ и перезапускаю мост...', true);
+    await api('/api/identity/speakers/' + encodeURIComponent(speakerId) + '/sync', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({profile_mcp_ids: profileMcpIds || {}})
+    });
+    idToast('Ключ синхронизирован, проброс личности включён и проверен', true);
+    await idLoadSpeakers();
+  } catch (e) {
+    idToast(e.message, false);
+  }
+}
+
+async function idDisableSpeaker(speakerId) {
+  try {
+    idToast('Отключаю проброс личности...', true);
+    await api('/api/identity/speakers/' + encodeURIComponent(speakerId) + '/disable', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({})
+    });
+    idToast('Проброс личности отключён и проверен', true);
+    await idLoadSpeakers();
+  } catch (e) {
+    idToast(e.message, false);
+  }
+}
+
+async function idSaveMaTokens() {
+  const inputs = Array.from(document.querySelectorAll('.id-ma-tok-input'));
+  const tokens = {};
+  inputs.forEach(inp => {
+    const val = inp.value.trim();
+    if (val) tokens[inp.dataset.profile] = val;
+  });
+  try {
+    const res = await api('/api/identity/ma_tokens', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({origin: document.getElementById('idTokOrigin').value.trim(), tokens})
+    });
+    inputs.forEach(inp => { inp.value = ''; });
+    idState.maTokens = res;
+    idRenderMaTokens();
+    idToast('Токены MA сохранены', true);
+  } catch (e) {
+    inputs.forEach(inp => { inp.value = ''; });
+    idToast(e.message, false);
+  }
+}
+
+async function idDeleteMaToken(profile) {
+  try {
+    const res = await api('/api/identity/ma_tokens/' + encodeURIComponent(profile), {method: 'DELETE'});
+    idState.maTokens = res;
+    idRenderMaTokens();
+    idToast(`Токен профиля «${profile}» удалён`, true);
+  } catch (e) {
+    idToast(e.message, false);
+  }
+}
+
+async function idTestMaToken(profile) {
+  try {
+    idToast(`Проверяю токен «${profile}» в MA...`, true);
+    const res = await api('/api/identity/ma_tokens/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({profile})
+    });
+    if (res.ok) {
+      const who = res.ma_username ? ` (${res.ma_username})` : '';
+      idToast(`Токен «${profile}» действителен${who}`, true);
+    } else {
+      idToast(`Проверка токена «${profile}»: ${res.status || 'error'}`, false);
+    }
+  } catch (e) {
+    idToast(e.message, false);
+  }
 }
 
 function wToast(msg, ok=true) {
@@ -2105,6 +3087,9 @@ class Handler(BaseHTTPRequestHandler):
         return (self.client_address[0] if self.client_address else "unknown")
 
     def _check_mutation_origin(self):
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs == "cross-site":
+            return False
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return True
@@ -2348,12 +3333,131 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200 if ok else 404, {"ok": ok} if ok else {"error": "Трек не найден"})
         return None
 
+    def _handle_identity_get(self, path):
+        eng = get_wave_engine()
+        if path == "/api/identity/overview":
+            profiles = [p["name"] for p in eng.list_profiles()]
+            return self._json(200, {
+                "profiles": profiles,
+                "fallback_profile": "Дом",
+                "hmac_key_present": bool(_read_hmac_key_hex()),
+                "identity_map": load_identity_map(),
+                "ma_users": eng.list_ma_users(),
+                "ma_tokens": eng.get_ma_user_tokens_detail(),
+            })
+        if path == "/api/identity/speakers":
+            speakers = load_speakers()
+            if not speakers:
+                return self._json(200, {"speakers": []})
+            with ThreadPoolExecutor(max_workers=min(4, len(speakers))) as ex:
+                result = list(ex.map(read_speaker_identity_safe, speakers))
+            return self._json(200, {"speakers": result})
+        return None
+
+    def _handle_identity_post(self, path):
+        ip = self._client_ip()
+        eng = get_wave_engine()
+        if path == "/api/identity/map":
+            if not _check_rate_limit(f"id_map:{ip}", 30, 60.0):
+                return self._json(429, {"error": "Слишком много запросов"})
+            body = self._read_json(require_json_ct=True)
+            uid = str(body.get("mcp_user_id") or "").strip()
+            prof = str(body.get("profile") or "").strip()
+            if not _MCP_USER_ID_RE.fullmatch(uid):
+                return self._json(400, {"error": "Некорректный mcp_user_id"})
+            valid = {p["name"].casefold(): p["name"] for p in eng.list_profiles()}
+            canon = valid.get(prof.casefold())
+            if not canon:
+                return self._json(400, {"error": "Неизвестный профиль"})
+            saved = upsert_identity_map_entry(uid, canon)
+            _audit_identity_admin("identity_map_upsert", mcp_user_id=uid, profile=canon)
+            return self._json(200, {"ok": True, "identity_map": saved})
+
+        m = re.fullmatch(r"/api/identity/speakers/([^/]+)/(sync|disable)", path)
+        if m:
+            sid = urllib.parse.unquote(m.group(1))
+            action = m.group(2)
+            if not _check_rate_limit(f"id_sync:{ip}:{sid}", 6, 60.0):
+                return self._json(429, {"error": "Слишком много попыток синхронизации"})
+            s = get_speaker(sid)
+            if not s:
+                return self._json(404, {"error": "Колонка не найдена"})
+            body = self._read_json(require_json_ct=True)
+            overrides = body.get("profile_mcp_ids") if action == "sync" else None
+            ok, res = sync_speaker_identity(s, enable=(action == "sync"), profile_mcp_ids=overrides)
+            if ok:
+                return self._json(200, res)
+            status = res.get("status")
+            code = 409 if status == "busy" else (400 if status in ("unsupported_version", "user_identity_missing", "invalid_speaker_id") else 500)
+            return self._json(code, res)
+
+        if path == "/api/identity/ma_tokens":
+            if not _check_rate_limit(f"id_tok:{ip}", 20, 60.0):
+                return self._json(429, {"error": "Слишком много запросов"})
+            body = self._read_json(require_json_ct=True)
+            tokens_in = body.get("tokens")
+            origin_in = body.get("origin")
+            res = eng.update_ma_user_tokens(tokens_update=tokens_in, origin=origin_in)
+            _audit_identity_admin("ma_tokens_updated", count=sum(1 for v in (res.get("configured_profiles") or {}).values() if v))
+            return self._json(200, res)
+
+        if path == "/api/identity/ma_tokens/test":
+            if not _check_rate_limit(f"id_tok_test:{ip}", 15, 60.0):
+                return self._json(429, {"error": "Слишком много проверок"})
+            body = self._read_json(require_json_ct=True)
+            profile = str(body.get("profile") or "").strip()
+            res = eng.test_ma_user_token(profile)
+            _audit_identity_admin("ma_token_tested", profile=profile, status=res.get("status"))
+            return self._json(200, res)
+
+        return None
+
+    def _handle_identity_delete(self, path):
+        eng = get_wave_engine()
+        m = re.fullmatch(r"/api/identity/map/([^/]+)", path)
+        if m:
+            uid = urllib.parse.unquote(m.group(1)).strip()
+            if not _MCP_USER_ID_RE.fullmatch(uid):
+                return self._json(400, {"error": "Некорректный mcp_user_id"})
+            saved = delete_identity_map_entry(uid)
+            if saved is None:
+                return self._json(404, {"error": "Связь не найдена"})
+            _audit_identity_admin("identity_map_delete", mcp_user_id=uid)
+            return self._json(200, {"ok": True, "identity_map": saved})
+
+        m = re.fullmatch(r"/api/identity/ma_tokens/([^/]+)", path)
+        if m:
+            prof = urllib.parse.unquote(m.group(1)).strip()
+            valid = {p["name"].casefold(): p["name"] for p in eng.list_profiles()}
+            canon = valid.get(prof.casefold())
+            if not canon:
+                return self._json(404, {"error": "Профиль не найден"})
+            res = eng.update_ma_user_tokens(delete_profiles=[canon])
+            _audit_identity_admin("ma_token_deleted", profile=canon)
+            return self._json(200, res)
+
+        return None
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/" or path == "/index.html":
             return self._html(200, HTML_PAGE)
+
+        if path.startswith("/api/identity/"):
+            if not _is_allowed_host(self.headers.get("Host")):
+                return self._json(421, {"error": "Misdirected Request"})
+            if not self._is_authorized_mutation():
+                return self._json(403, {"error": "Forbidden"})
+            try:
+                handled = self._handle_identity_get(path)
+                if handled is not None:
+                    return handled
+            except Exception as exc:
+                print(f"[identity GET err] {path}: {type(exc).__name__}", flush=True)
+                return self._json(500, {"error": "Внутренняя ошибка идентификации"})
+            return self._json(404, {"error": "Not found"})
 
         if path.startswith("/api/wave/"):
             if not _is_allowed_host(self.headers.get("Host")):
@@ -2397,6 +3501,22 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if not self._is_authorized_mutation():
             return self._json(403, {"error": "Forbidden"})
+        if path.startswith("/api/identity/"):
+            if not _is_allowed_host(self.headers.get("Host")):
+                return self._json(421, {"error": "Misdirected Request"})
+            try:
+                handled = self._handle_identity_post(path)
+                if handled is not None:
+                    return handled
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+                return True
+            except Exception as exc:
+                print(f"[identity POST err] {path}: {type(exc).__name__}", flush=True)
+                return self._json(500, {"error": "Внутренняя ошибка идентификации"})
+            return self._json(404, {"error": "Not found"})
         if path.startswith("/api/wave/"):
             if not _is_allowed_host(self.headers.get("Host")):
                 return self._json(421, {"error": "Misdirected Request"})
@@ -2426,14 +3546,17 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             name = (body.get("name") or "").strip()
             host = (body.get("host") or "").strip()
-            port = int(body.get("port") or 2222)
             if not name or not host:
                 return self._json(400, {"error": "Укажите name и host"})
+            try:
+                host, port, user = _validate_ssh_target(host, body.get("port") or 2222, "root")
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
             sid = re.sub(r"[^a-z0-9]+", "-", f"{host}-{port}").strip("-")
             speakers = load_speakers()
             if any(x["id"] == sid for x in speakers):
                 sid = sid + "-" + str(len(speakers) + 1)
-            speakers.append({"id": sid, "name": name, "host": host, "port": port, "user": "root"})
+            speakers.append({"id": sid, "name": name, "host": host, "port": port, "user": user})
             save_speakers(speakers)
             return self._json(200, {"id": sid})
 
@@ -2462,6 +3585,19 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if not self._is_authorized_mutation():
             return self._json(403, {"error": "Forbidden"})
+        if path.startswith("/api/identity/"):
+            if not _is_allowed_host(self.headers.get("Host")):
+                return self._json(421, {"error": "Misdirected Request"})
+            try:
+                handled = self._handle_identity_delete(path)
+                if handled is not None:
+                    return handled
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except Exception as exc:
+                print(f"[identity DELETE err] {path}: {type(exc).__name__}", flush=True)
+                return self._json(500, {"error": "Внутренняя ошибка идентификации"})
+            return self._json(404, {"error": "Not found"})
         if path.startswith("/api/wave/"):
             if not _is_allowed_host(self.headers.get("Host")):
                 return self._json(421, {"error": "Misdirected Request"})

@@ -45,7 +45,7 @@ LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
 LISTENBRAINZ_SIMILAR_ALGO = (
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
-HTTP_USER_AGENT = "ha_mcp_speakers/1.3.0 (https://github.com/xpoh1980/ha_mcp_speakers)"
+HTTP_USER_AGENT = "ha_mcp_speakers/1.4.0 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
 LIVE_PROBE_COALESCE_SECONDS = 2.0
@@ -2481,6 +2481,171 @@ class WaveEngine:
             "home_token_present": "дом" in tokens if status == "ok" else False,
             "tls_transport": cur_origin.startswith("https://") if ok_u else False,
         }
+
+    def get_ma_user_tokens_detail(self) -> dict[str, Any]:
+        """Return per-profile boolean presence flags for MA user tokens (NEVER values or masks)."""
+        cfg = self._get_raw_settings()
+        ok_u, _, cur_origin = validate_ma_url(cfg["ma_url"])
+        status, file_origin, tokens = self._load_ma_user_tokens_file()
+        origin_matches = bool(status == "ok" and ok_u and file_origin == cur_origin)
+        profiles = self.list_profiles()
+        flags: dict[str, bool] = {}
+        for p in profiles:
+            pname = str(p["name"])
+            k = pname.casefold()
+            flags[pname] = bool(origin_matches and k in tokens)
+        return {
+            "origin": cur_origin if ok_u else "",
+            "file_origin": file_origin or "",
+            "status": status,
+            "origin_matches": origin_matches,
+            "tls_transport": cur_origin.startswith("https://") if ok_u else False,
+            "configured_profiles": flags,
+        }
+
+    def update_ma_user_tokens(
+        self,
+        tokens_update: Optional[dict[str, Any]] = None,
+        origin: Optional[str] = None,
+        delete_profiles: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Atomically update /data/ma_user_tokens.json pinned strictly to server ma_url origin.
+
+        Empty token string keeps the existing token (when file origin matches server ma_url).
+        Rejects any origin that does not exactly match server ma_url origin (C-1).
+        """
+        cfg = self._get_raw_settings()
+        ok_u, _, cur_origin = validate_ma_url(cfg["ma_url"])
+        if not ok_u:
+            raise ValueError("Некорректный серверный ma_url")
+        if origin is not None and str(origin).strip() != "":
+            ok_in, _, norm_in = validate_ma_url(str(origin).strip())
+            if not ok_in or norm_in != cur_origin:
+                raise ValueError("Origin должен совпадать с адресом Music Assistant в настройках волны")
+
+        path = self.ma_user_tokens_path
+        with self._lock:
+            valid_profiles = {str(p["name"]).casefold(): str(p["name"]) for p in self.list_profiles()}
+            status, file_origin, existing_tokens = self._load_ma_user_tokens_file()
+            new_map: dict[str, str] = {}
+            if status == "ok" and file_origin == cur_origin:
+                for pname in valid_profiles.values():
+                    k = pname.casefold()
+                    if k in existing_tokens:
+                        new_map[pname] = existing_tokens[k].reveal()
+
+            if delete_profiles:
+                for dp in delete_profiles:
+                    dk = _clean_text(dp, 80).casefold()
+                    dk = PROFILE_ALIASES.get(dk, dk).casefold()
+                    canon = valid_profiles.get(dk)
+                    if canon:
+                        new_map.pop(canon, None)
+
+            if tokens_update is not None:
+                if not isinstance(tokens_update, dict):
+                    raise ValueError("Ожидается объект tokens")
+                for raw_prof, raw_tok in tokens_update.items():
+                    if not isinstance(raw_prof, str) or not isinstance(raw_tok, str):
+                        raise ValueError("Некорректная запись токена")
+                    pk = _clean_text(raw_prof, 80).casefold()
+                    pk = pk if pk in valid_profiles else PROFILE_ALIASES.get(pk, "").casefold()
+                    canon = valid_profiles.get(pk)
+                    if not canon:
+                        raise ValueError("Указан неизвестный профиль")
+                    tok = raw_tok.strip()
+                    if not tok:
+                        continue
+                    if len(tok) > 2048 or "\r" in tok or "\n" in tok or "\x00" in tok:
+                        raise ValueError("Некорректный формат токена")
+                    new_map[canon] = tok
+
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            if os.path.islink(path):
+                raise ValueError("Отказ записи в символическую ссылку")
+            payload = json.dumps({"origin": cur_origin, "tokens": new_map}, ensure_ascii=False, indent=2) + "\n"
+            if len(payload.encode("utf-8")) > MA_USER_TOKENS_MAX_BYTES:
+                raise ValueError("Файл токенов превышает лимит 64 КБ")
+            import tempfile
+            fd, tmp_path = tempfile.mkstemp(prefix=".ma_tok.", suffix=".tmp", dir=parent or ".")
+            try:
+                if os.name == "posix":
+                    os.chmod(tmp_path, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+                    tmp.write(payload)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                if os.path.islink(path):
+                    raise ValueError("Отказ записи в символическую ссылку")
+                os.replace(tmp_path, path)
+                if os.name == "posix":
+                    os.chmod(path, 0o600)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            return self.get_ma_user_tokens_detail()
+
+    def test_ma_user_token(self, profile: Any) -> dict[str, Any]:
+        """Verify the saved MA LLAT for profile using auth/me without exposing the token or MA error body."""
+        cfg = self._get_raw_settings()
+        pname = _clean_text(profile, 80)
+        if not pname:
+            return {"ok": False, "status": "not_configured"}
+        tok, scope = self._resolve_user_ma_token(cfg, pname)
+        if scope == "origin_mismatch":
+            return {"ok": False, "status": "origin_mismatch"}
+        if scope == "config_error":
+            return {"ok": False, "status": "config_error"}
+        if scope not in ("user", "home_token") or tok is None:
+            return {"ok": False, "status": "not_configured"}
+        try:
+            me = self.ma.call_as_user(cfg["ma_url"], tok, "auth/me", timeout=6.0)
+            username = ""
+            if isinstance(me, dict):
+                username = _clean_text(me.get("display_name") or me.get("username") or me.get("name") or "", 64)
+            return {"ok": True, "status": "ok", "ma_username": username}
+        except MusicAssistantError as exc:
+            if exc.status == "user_not_permitted":
+                return {"ok": False, "status": "forbidden"}
+            if exc.status == "auth_required":
+                return {"ok": False, "status": "unauthorized"}
+            if exc.status == "offline":
+                return {"ok": False, "status": "offline"}
+            return {"ok": False, "status": "error"}
+        except Exception:
+            return {"ok": False, "status": "error"}
+
+    def list_ma_users(self) -> dict[str, Any]:
+        """Best-effort fetch of Music Assistant users (graceful fallback if non-admin or unsupported)."""
+        cfg = self._get_raw_settings()
+        eff_token = self._effective_ma_token(cfg)
+        if cfg.get("ma_token") and not eff_token:
+            return {"available": False, "users": [], "status": "origin_mismatch"}
+        try:
+            raw = self.ma.call(cfg["ma_url"], eff_token, "auth/users")
+        except MusicAssistantError as exc:
+            return {"available": False, "users": [], "status": exc.status}
+        except Exception:
+            return {"available": False, "users": [], "status": "error"}
+        items = raw.get("items") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return {"available": False, "users": [], "status": "unsupported"}
+        users: list[dict[str, str]] = []
+        for u in items[:64]:
+            if not isinstance(u, dict):
+                continue
+            users.append({
+                "user_id": _clean_text(u.get("user_id") or u.get("id") or "", 64),
+                "username": _clean_text(u.get("username") or "", 64),
+                "display_name": _clean_text(u.get("display_name") or u.get("name") or u.get("username") or "", 64),
+                "role": _clean_text(u.get("role") or "", 32),
+            })
+        return {"available": True, "users": users, "status": "ok"}
 
     def _dedup_get(self, scope: str, request_id: str, profile: str = "") -> Optional[dict[str, Any]]:
         rid = (request_id or "").strip()
