@@ -1558,3 +1558,359 @@ def test_ma_events_added_deleted_malformed_close_debounce_and_push_safety(tmp_pa
         assert mock_ma.added == []
     finally:
         eng2.close()
+
+
+# ---------------------------------------------------------------------------
+# Release 1.2.3: Live MA current track, WS events, feedback guards & HTTP/MCP
+# ---------------------------------------------------------------------------
+
+def _make_live_ma(players_fn, queues_fn=None, calls=None, queues_error=False, fav_calls=None, search_calls=None):
+    async def _connect(url):
+        def script(msg):
+            cmd = msg["command"]
+            mid = msg["message_id"]
+            if calls is not None:
+                calls.append(cmd)
+            if cmd == "auth":
+                return [{"message_id": mid, "result": {"authenticated": True}}]
+            if cmd == "players/all":
+                res = players_fn() if callable(players_fn) else players_fn
+                return [{"message_id": mid, "result": res}]
+            if cmd == "player_queues/all":
+                if queues_error:
+                    return [{"message_id": mid, "error_code": 1, "details": "unsupported"}]
+                res = queues_fn() if callable(queues_fn) else (queues_fn or [])
+                return [{"message_id": mid, "result": res}]
+            if cmd == "music/favorites/add_item":
+                if fav_calls is not None:
+                    fav_calls.append(msg["args"]["item"])
+                return [{"message_id": mid, "result": None}]
+            if cmd == "music/search":
+                if search_calls is not None:
+                    search_calls.append(msg["args"]["search_query"])
+                return [{"message_id": mid, "result": {"tracks": []}}]
+            return [{"message_id": mid, "result": []}]
+
+        return _FakeWS(script)
+
+    return we.MusicAssistantClient(ws_connect=_connect, timeout=2.0)
+
+
+def _insert_stale_session(eng, profile_name="Дом", player_id="p_live", player_name="Яндекс мини (кабинет)", artist="Jeff Buckley", track="Forget Her", source="deezer_related_artist"):
+    conn = sqlite3.connect(eng.db_path)
+    try:
+        pid = conn.execute("SELECT id FROM profiles WHERE name = ?", (profile_name,)).fetchone()[0]
+        conn.execute(
+            "INSERT OR REPLACE INTO wave_sessions "
+            "(profile_id, player_id, player_name, seed, mood, current_artist, current_track, current_uri, source, updated_at) "
+            "VALUES (?, ?, ?, '', '', ?, ?, '', ?, '2026-12-21T19:00:00+00:00')",
+            (pid, player_id, player_name, artist, track, source),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_live_current_track_overrides_stale_wave_sessions(tmp_path):
+    players = [{
+        "player_id": "p_live",
+        "display_name": "Яндекс мини (кабинет)",
+        "playback_state": "playing",
+        "active_source": "queue_1",
+        "available": None,  # exercises _tristate_bool -> True
+        "enabled": True,
+        "current_media": {
+            "artist": "Mrazota x DarkD",
+            "title": "",
+            "uri": "http://evil/bad.mp3",
+            "image_url": "http://cdn.example/cover.jpg",
+            "media_type": "track",
+        },
+    }]
+    queues = [{
+        "queue_id": "queue_1",
+        "display_name": "Яндекс мини (кабинет)",
+        "state": "playing",
+        "active": True,
+        "current_item": {
+            "name": "Пилигримы",
+            "media_item": {
+                "item_id": "100",
+                "uri": "yandex_music://track/100",
+                "name": "Пилигримы",
+                "artists": [{"name": "Mrazota"}, {"name": "DarkD"}],
+                "media_type": "track",
+                "favorite": False,
+            },
+        },
+    }]
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_make_live_ma(players, queues))
+    try:
+        _insert_stale_session(eng)
+        st = eng.get_status(profile="Дом", probe_ma=True, player_id="p_live")
+        assert st["ma_status"] == "connected"
+        assert st["live_source"] == "ma_live"
+        assert st["from_cache"] is False
+        ct = st["current_track"]
+        assert ct is not None
+        assert ct["artist"] == "Mrazota x DarkD"
+        assert ct["track"] == "Пилигримы"
+        assert ct["uri"] == "yandex_music://track/100"
+        assert ct["selection_reason"] == "selected_player_playing"
+        assert ct["is_live"] is True
+        assert ct["track_kind"] == "track"
+        assert st["players"][0]["available"] is True
+        raw = json.dumps(st, ensure_ascii=False)
+        assert "image_url" not in raw
+        assert "cdn.example" not in raw
+        assert "http://evil" not in raw
+        assert "_compacted" not in raw
+    finally:
+        eng.close()
+
+
+def test_player_selection_priority_and_synced_group(tmp_path):
+    state = {
+        "players": [
+            {"player_id": "p_sel", "display_name": "Кабинет", "playback_state": "paused", "current_media": {"artist": "PA", "title": "PT", "uri": "library://track/1", "media_type": "track"}},
+            {"player_id": "p_other", "display_name": "Гостиная", "playback_state": "playing", "current_media": {"artist": "OA", "title": "OT", "uri": "library://track/2", "media_type": "track"}},
+            {"player_id": "p_child", "display_name": "Кухня", "playback_state": "idle", "synced_to": "p_other"},
+        ],
+    }
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_make_live_ma(lambda: state["players"]))
+    try:
+        # Selected player paused while another is playing -> fallback for display
+        s1 = eng.get_status(probe_ma=True, player_id="p_sel", force_probe=True)
+        assert s1["current_track"]["player_id"] == "p_other"
+        assert s1["current_track"]["selection_reason"] == "active_playing_fallback"
+
+        # Synced child inherits master's playing track
+        s_child = eng.get_status(probe_ma=True, player_id="p_child", force_probe=True)
+        assert s_child["current_track"]["player_id"] == "p_child"
+        assert s_child["current_track"]["track"] == "OT"
+        assert s_child["current_track"]["selection_reason"] == "selected_player_playing"
+
+        # All idle -> current_track is None, live_source == ma_idle
+        state["players"] = [
+            {"player_id": "p_sel", "display_name": "Кабинет", "playback_state": "idle"},
+            {"player_id": "p_other", "display_name": "Гостиная", "playback_state": "idle"},
+        ]
+        s_idle = eng.get_status(probe_ma=True, player_id="p_sel", force_probe=True)
+        assert s_idle["current_track"] is None
+        assert s_idle["live_source"] == "ma_idle"
+    finally:
+        eng.close()
+
+
+def test_queues_unavailable_degrades_gracefully_and_coalesce(tmp_path):
+    calls = []
+    players = [{
+        "player_id": "p1",
+        "display_name": "Кабинет",
+        "playback_state": "playing",
+        "active_source": "q1",
+        "current_media": {"artist": "Solo", "title": "Song", "uri": "library://track/5", "media_type": "track"},
+    }]
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_make_live_ma(players, calls=calls, queues_error=True))
+    try:
+        s1 = eng.get_status(probe_ma=True, player_id="p1")
+        assert s1["from_cache"] is False
+        assert s1["current_track"]["artist"] == "Solo"
+        assert s1["current_track"]["track"] == "Song"
+        assert eng._queues_unavailable is True
+        assert calls.count("player_queues/all") == 1
+
+        # Second call inside 2s window hits coalesce cache -> zero extra RPCs
+        s2 = eng.get_status(probe_ma=True, player_id="p1")
+        assert s2["from_cache"] is True
+        assert calls.count("players/all") == 1
+        assert calls.count("player_queues/all") == 1
+
+        # Forced probe after ma_error does NOT re-call player_queues/all on same connection
+        eng.get_status(probe_ma=True, player_id="p1", force_probe=True)
+        assert calls.count("players/all") == 2
+        assert calls.count("player_queues/all") == 1
+    finally:
+        eng.close()
+
+
+def test_ws_live_events_semantic_seq_disconnect_and_tombstone_pruning(tmp_path):
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_offline_ma())
+    try:
+        eng._on_ma_event({
+            "event": "player_updated",
+            "object_id": "p1",
+            "data": {
+                "player_id": "p1",
+                "display_name": "Кабинет",
+                "playback_state": "playing",
+                "elapsed_time": 10,
+                "current_media": {"artist": "A", "title": "T", "uri": "library://track/1", "media_type": "track"},
+            },
+        })
+        seq1 = eng._live_player_seq["p1"]
+        # Elapsed time tick alone MUST NOT increment semantic seq
+        eng._on_ma_event({
+            "event": "player_updated",
+            "object_id": "p1",
+            "data": {
+                "player_id": "p1",
+                "display_name": "Кабинет",
+                "playback_state": "playing",
+                "elapsed_time": 42,
+                "current_media": {"artist": "A", "title": "T", "uri": "library://track/1", "media_type": "track"},
+            },
+        })
+        assert eng._live_player_seq["p1"] == seq1
+
+        eng._on_ma_event({
+            "event": "player_added",
+            "object_id": "p2",
+            "data": {"player_id": "p2", "display_name": "Спальня", "playback_state": "idle"},
+        })
+        eng._on_ma_event({
+            "event": "queue_updated",
+            "object_id": "p1",
+            "data": {"queue_id": "p1", "state": "playing", "active": True, "current_item": {"name": "A - T", "uri": "library://track/1"}},
+        })
+        st = eng.get_status(probe_ma=False, player_id="p1")
+        assert st["current_track"]["track"] == "T"
+        assert st["from_cache"] is True
+
+        # Tombstone pruning clears old removed players while keeping live entries
+        eng._on_ma_event({"event": "player_removed", "object_id": "p2"})
+        eng._live_seq_counter += 100
+        with eng._live_lock:
+            eng._prune_seq_tombstones(eng._live_players, eng._live_player_seq)
+        assert "p2" not in eng._live_player_seq
+        assert "p1" in eng._live_player_seq
+
+        # Disconnect clears cache and resets _queues_unavailable
+        eng._queues_unavailable = True
+        eng._on_ma_event({"event": "_ws_disconnected"})
+        assert eng._queues_unavailable is False
+        st_after = eng.get_status(probe_ma=False, player_id="p1")
+        assert st_after["current_track"] is None
+    finally:
+        eng.close()
+
+
+def test_live_feedback_uri_norm_strict_player_radio_and_http_contracts(tmp_path, monkeypatch):
+    fav_calls = []
+    search_calls = []
+    state = {
+        "players": [
+            {
+                "player_id": "p_live",
+                "display_name": "Кабинет",
+                "playback_state": "playing",
+                "current_media": {"artist": "Mrazota x DarkD", "title": "Пилигримы", "uri": "yandex_music://track/100/", "media_type": "track"},
+            },
+            {"player_id": "p_idle", "display_name": "Спальня", "playback_state": "idle"},
+            {
+                "player_id": "p_radio",
+                "display_name": "Кухня",
+                "playback_state": "playing",
+                "active_source": "p_radio",
+                "current_media": {"title": "Радио", "uri": "radio://station/1", "media_type": "radio"},
+            },
+        ],
+        "queues": [
+            {
+                "queue_id": "p_radio",
+                "state": "playing",
+                "active": True,
+                "current_item": {
+                    "name": "Радио",
+                    "uri": "radio://station/1",
+                    "media_type": "radio",
+                    "streamdetails": {"stream_title": "/mnt/radio.mp3"},
+                },
+            }
+        ],
+    }
+    ma = _make_live_ma(lambda: state["players"], lambda: state["queues"], fav_calls=fav_calls, search_calls=search_calls)
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=ma)
+    _insert_stale_session(eng)
+    monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+    panel._rate_buckets.clear()
+
+    srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # GET / returns Cache-Control: no-store
+        code, hdrs, _ = _http_req(base, "GET", "/")
+        assert code == 200
+        assert "no-store" in (hdrs.get("Cache-Control") or "").lower()
+
+        # Invalid player_id is ignored in status and rejected with 400 in feedback
+        code, _, raw_st = _http_req(base, "GET", "/api/wave/status?player_id=..%2Fbad%20id%0A")
+        assert code == 200
+        code, _, _ = _http_req(base, "POST", "/api/wave/feedback", body={"profile": "Дом", "action": "like", "player_id": "../bad id\n"})
+        assert code == 400
+
+        # Live like with normalized expected_uri (trailing slash + uppercase scheme) succeeds on LIVE track
+        code, _, raw_ok = _http_req(base, "POST", "/api/wave/feedback", body={
+            "profile": "Дом",
+            "action": "like",
+            "player_id": "p_live",
+            "expected_uri": "YANDEX_MUSIC://track/100",
+            "allow_session_fallback": False,
+        })
+        assert code == 200
+        fb = json.loads(raw_ok)
+        assert fb["artist"] == "Mrazota x DarkD"
+        assert fb["track"] == "Пилигримы"
+        assert fb["resolved_track_source"] == "live"
+        assert eng._push_favorite_to_ma(fb["artist"], fb["track"], uri_hint=fb["resolved_uri"]) is True
+        assert fav_calls == ["yandex_music://track/100/"]
+        assert search_calls == []
+
+        # expected_uri mismatch -> HTTP 409 track_changed
+        code, _, raw_409 = _http_req(base, "POST", "/api/wave/feedback", body={
+            "profile": "Дом",
+            "action": "like",
+            "player_id": "p_live",
+            "expected_uri": "yandex_music://track/999",
+            "allow_session_fallback": False,
+        })
+        assert code == 409
+        assert json.loads(raw_409)["status"] == "track_changed"
+
+        # Strict player_id on idle speaker never likes p_live -> HTTP 409 live_track_unavailable
+        code, _, raw_idle = _http_req(base, "POST", "/api/wave/feedback", body={
+            "profile": "Дом",
+            "action": "like",
+            "player_id": "p_idle",
+            "allow_session_fallback": False,
+        })
+        assert code == 409
+        assert json.loads(raw_idle)["status"] == "live_track_unavailable"
+
+        # Radio stream strips absolute path in stream_title and rejects feedback with HTTP 400
+        code, _, raw_r = _http_req(base, "GET", "/api/wave/status?player_id=p_radio")
+        assert code == 200
+        r_st = json.loads(raw_r)
+        assert r_st["current_track"]["track_kind"] == "radio"
+        assert "/mnt/radio.mp3" not in raw_r
+        code, _, _ = _http_req(base, "POST", "/api/wave/feedback", body={
+            "profile": "Дом",
+            "action": "like",
+            "player_id": "p_radio",
+            "allow_session_fallback": False,
+        })
+        assert code == 400
+
+        # MCP tool_wave_feedback forwards optional player_id and player_name
+        seen_mcp = {}
+        monkeypatch.setattr(server, "_wave_panel_request", lambda method, path, body=None, timeout=10: (seen_mcp.update({"method": method, "path": path, "body": body}) or {"ok": True}))
+        out_mcp = server.tool_wave_feedback({"profile": "Дом", "action": "like", "player_id": "p_live", "player_name": "Кабинет"})
+        assert out_mcp["success"] is True
+        assert seen_mcp["body"]["player_id"] == "p_live"
+        assert seen_mcp["body"]["player_name"] == "Кабинет"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()

@@ -44,8 +44,12 @@ LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
 LISTENBRAINZ_SIMILAR_ALGO = (
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
-HTTP_USER_AGENT = "ha_mcp_speakers/1.2.1 (https://github.com/xpoh1980/ha_mcp_speakers)"
+HTTP_USER_AGENT = "ha_mcp_speakers/1.2.3 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
+LIVE_PROBE_COALESCE_SECONDS = 2.0
+LIVE_CACHE_MAX_ENTRIES = 128
+LIVE_CACHE_TTL_SECONDS = 30.0
 SCHEMA_VERSION = 2
 
 DEFAULT_PROFILES = ("Виталий", "Алёна", "Макс", "Таня", "Дом")
@@ -650,6 +654,16 @@ class MusicAssistantError(Exception):
         self.message = message
 
 
+class TrackConflictError(Exception):
+    """Raised when feedback targets a stale/changed/unavailable live MA track (HTTP 409)."""
+
+    def __init__(self, status: str, message: str, current_track: Optional[dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.current_track = current_track
+
+
 def _ws_is_closed(ws: Any) -> bool:
     if ws is None:
         return True
@@ -727,6 +741,333 @@ def _is_ma_track_event(event_name: str, data: Any, object_id: str = "") -> bool:
         return True
     ref = str(object_id or "").lower()
     return event_name == "media_item_deleted" and ("://track/" in ref or ":track:" in ref)
+
+
+def _is_valid_player_id(player_id: str) -> bool:
+    return bool(player_id and _PLAYER_ID_RE.fullmatch(player_id))
+
+
+def _normalize_playback_state(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        raw = raw.get("value") or raw.get("state") or ""
+    s = _clean_text(raw, 40).lower()
+    if s in ("playing", "paused", "idle", "off", "standby", "buffering"):
+        return s
+    return s
+
+
+def _split_artist_title(text: str) -> tuple[str, str]:
+    """Split 'Artist - Track' into (artist, track), else return ('', text)."""
+    cleaned = _clean_text(text, MAX_TEXT_LEN)
+    if not cleaned:
+        return "", ""
+    for sep in (" — ", " – ", " - "):
+        if sep in cleaned:
+            left, right = cleaned.split(sep, 1)
+            if left.strip() and right.strip():
+                return _clean_text(left, MAX_TEXT_LEN), _clean_text(right, MAX_TEXT_LEN)
+    return "", cleaned
+
+
+def _extract_artists_list(artists: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(artists, list):
+        for a in artists:
+            name = _clean_text(a.get("name") if isinstance(a, dict) else a)
+            if name:
+                names.append(name)
+    elif isinstance(artists, dict):
+        name = _clean_text(artists.get("name"))
+        if name:
+            names.append(name)
+    return names
+
+
+def _tristate_bool(raw: dict[str, Any], key: str, default: bool = True) -> bool:
+    val = raw.get(key, default)
+    return default if val is None else bool(val)
+
+
+def _normalize_ma_uri(uri: str) -> str:
+    cleaned = _clean_text(uri, 512)
+    if not cleaned or "://" not in cleaned:
+        return ""
+    scheme, rest = cleaned.split("://", 1)
+    return f"{scheme.lower()}://{rest.rstrip('/')}"
+
+
+def _compact_ma_current_media(raw: Any) -> Optional[dict[str, Any]]:
+    """Extract only safe, compact metadata from Player.current_media (no external image URLs)."""
+    if not isinstance(raw, dict):
+        return None
+    title = _clean_text(raw.get("title") or raw.get("name"), MAX_TEXT_LEN)
+    artist = _clean_text(raw.get("artist"), MAX_TEXT_LEN)
+    if not artist and title:
+        split_a, split_t = _split_artist_title(title)
+        if split_a:
+            artist, title = split_a, split_t
+    raw_uri = _clean_text(raw.get("uri"), 512)
+    uri = raw_uri if is_safe_ma_uri(raw_uri) else ""
+    mtype = _clean_text(raw.get("media_type") or "", 40).lower()
+    if not (title or artist or uri):
+        return None
+    return {
+        "artist": artist,
+        "title": title,
+        "uri": uri,
+        "media_type": mtype,
+    }
+
+
+def _compact_ma_player(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    pid = _clean_text(raw.get("player_id"), 120)
+    if not pid:
+        return None
+    pb_state = _normalize_playback_state(raw.get("playback_state"))
+    legacy_state = _normalize_playback_state(raw.get("state"))
+    eff_state = pb_state or legacy_state
+    active_source = _clean_text(raw.get("active_source"), 120)
+    synced_to = _clean_text(raw.get("synced_to"), 120)
+    group_raw = raw.get("group_members")
+    group_members: list[str] = []
+    if isinstance(group_raw, list):
+        for gm in group_raw[:32]:
+            if isinstance(gm, str) and (gm_id := _clean_text(gm, 120)):
+                group_members.append(gm_id)
+    cm = _compact_ma_current_media(raw.get("current_media"))
+    return {
+        "player_id": pid,
+        "name": _clean_text(raw.get("display_name") or raw.get("name") or pid, 120),
+        "available": _tristate_bool(raw, "available", True),
+        "enabled": _tristate_bool(raw, "enabled", True),
+        "state": eff_state,
+        "playback_state": eff_state,
+        "provider": _clean_text(raw.get("provider") or "", 60),
+        "active_source": active_source,
+        "synced_to": synced_to,
+        "group_members": group_members,
+        "current_media": cm,
+        "_compacted": True,
+    }
+
+
+def _compact_ma_queue(raw: Any, fallback_queue_id: str = "") -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    qid = _clean_text(raw.get("queue_id") or fallback_queue_id, 120)
+    if not qid:
+        return None
+    state = _normalize_playback_state(raw.get("state"))
+    active = bool(raw.get("active", False))
+    cur_item_raw = raw.get("current_item")
+    cur_item: Optional[dict[str, Any]] = None
+    if isinstance(cur_item_raw, dict):
+        mi = cur_item_raw.get("media_item")
+        mi_dict = mi if isinstance(mi, dict) else {}
+        mi_mtype = _clean_text(mi_dict.get("media_type") or cur_item_raw.get("media_type") or "", 40).lower()
+        mi_artists = _extract_artists_list(mi_dict.get("artists"))
+        if not mi_artists:
+            for alt_key in ("artist", "artist_str"):
+                alt = _clean_text(mi_dict.get(alt_key))
+                if alt:
+                    mi_artists.append(alt)
+                    break
+        mi_track = _clean_text(mi_dict.get("name"))
+        qi_name = _clean_text(cur_item_raw.get("name"))
+        stream_details = cur_item_raw.get("streamdetails")
+        stream_title = _clean_text(stream_details.get("stream_title")) if isinstance(stream_details, dict) else ""
+        if stream_title and (stream_title.startswith(("/", "\\")) or "://" in stream_title):
+            stream_title = ""
+        raw_uri = _clean_text(mi_dict.get("uri") or cur_item_raw.get("uri"), 512)
+        uri = raw_uri if is_safe_ma_uri(raw_uri) else ""
+        item_id = _clean_text(mi_dict.get("item_id") or cur_item_raw.get("queue_item_id"), 120)
+        fav = mi_dict.get("favorite")
+        if not isinstance(fav, bool):
+            fav = None
+        qi_artist = ""
+        qi_track = ""
+        if mi_track:
+            qi_track = mi_track
+            qi_artist = ", ".join(mi_artists) if mi_artists else ""
+        elif qi_name:
+            qi_artist, qi_track = _split_artist_title(qi_name)
+        if not qi_artist and qi_track and qi_name and mi_mtype != "radio":
+            sp_a, sp_t = _split_artist_title(qi_name)
+            if sp_a:
+                qi_artist, qi_track = sp_a, sp_t
+        if mi_mtype == "radio" and stream_title:
+            st_a, st_t = _split_artist_title(stream_title)
+            if st_a:
+                qi_artist, qi_track = st_a, st_t
+            elif not qi_track:
+                qi_track = stream_title
+        if qi_artist or qi_track or uri or stream_title:
+            cur_item = {
+                "artist": qi_artist,
+                "artists_count": len(mi_artists),
+                "track": qi_track,
+                "stream_title": stream_title,
+                "uri": uri,
+                "item_id": item_id,
+                "favorite": fav,
+                "media_type": mi_mtype,
+            }
+    return {
+        "queue_id": qid,
+        "display_name": _clean_text(raw.get("display_name") or "", 120),
+        "state": state,
+        "active": active,
+        "current_item": cur_item,
+        "_compacted": True,
+    }
+
+
+def _player_semantic_sig(p: dict[str, Any]) -> tuple[Any, ...]:
+    cm = p.get("current_media") or {}
+    return (
+        p.get("playback_state"),
+        p.get("active_source"),
+        p.get("synced_to"),
+        p.get("available"),
+        p.get("enabled"),
+        cm.get("uri"),
+        cm.get("artist"),
+        cm.get("title"),
+        cm.get("media_type"),
+    )
+
+
+def _queue_semantic_sig(q: dict[str, Any]) -> tuple[Any, ...]:
+    ci = q.get("current_item") or {}
+    return (
+        q.get("state"),
+        q.get("active"),
+        ci.get("uri"),
+        ci.get("item_id"),
+        ci.get("artist"),
+        ci.get("track"),
+        ci.get("stream_title"),
+        ci.get("media_type"),
+    )
+
+
+def _detect_track_kind(media_type: str, uri: str) -> str:
+    mt = (media_type or "").lower()
+    u = (uri or "").lower()
+    if mt == "radio" or u.startswith("radio://"):
+        return "radio"
+    if mt == "track" or "://track/" in u or ":track:" in u:
+        return "track"
+    return "unknown"
+
+
+def _resolve_player_track(
+    player: dict[str, Any],
+    players_by_id: dict[str, dict[str, Any]],
+    queues_by_id: dict[str, dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Combine a MA player and its active/synced queue into a normalized live track snapshot."""
+    pid = player["player_id"]
+    pname = player["name"]
+    master: Optional[dict[str, Any]] = None
+    synced_to = player.get("synced_to") or ""
+    if synced_to and synced_to != pid:
+        master = players_by_id.get(synced_to)
+
+    # Resolve queue: active_source -> master.active_source -> player_id -> master.player_id
+    queue: Optional[dict[str, Any]] = None
+    queue_candidates = [
+        player.get("active_source") or "",
+        (master.get("active_source") or "") if master else "",
+        pid,
+        master["player_id"] if master else "",
+    ]
+    for qid in queue_candidates:
+        if qid and qid in queues_by_id:
+            queue = queues_by_id[qid]
+            break
+
+    # Resolve effective playback state (player -> master -> queue).
+    p_state = player.get("playback_state") or player.get("state") or ""
+    m_state = (master.get("playback_state") or master.get("state") or "") if master else ""
+    q_state = (queue.get("state") or "") if queue else ""
+    eff_state = p_state or m_state or q_state
+    if eff_state in ("", "idle", "off", "standby") and m_state in ("playing", "paused"):
+        eff_state = m_state
+    if eff_state not in ("playing", "paused"):
+        return None
+
+    qi = (queue.get("current_item") if isinstance(queue, dict) else None) or None
+    cm = player.get("current_media") or (master.get("current_media") if master else None) or None
+
+    qi_uri = (qi or {}).get("uri") or ""
+    cm_uri = (cm or {}).get("uri") or ""
+    qi_mtype = (qi or {}).get("media_type") or ""
+    cm_mtype = (cm or {}).get("media_type") or ""
+    eff_mtype = qi_mtype or cm_mtype
+    eff_uri = qi_uri or cm_uri
+    track_kind = _detect_track_kind(eff_mtype, eff_uri)
+
+    artist = ""
+    track = ""
+    item_id = (qi or {}).get("item_id") or ""
+    fav = (qi or {}).get("favorite") if qi else None
+    same_uri = (not qi_uri) or (not cm_uri) or (qi_uri == cm_uri)
+
+    if track_kind == "radio":
+        if cm:
+            artist = cm.get("artist") or ""
+            track = cm.get("title") or ""
+        if not artist and qi and qi.get("stream_title"):
+            st_a, st_t = _split_artist_title(qi["stream_title"])
+            if st_a:
+                artist, track = st_a, st_t
+            elif not track:
+                track = st_t
+        if not track and qi:
+            track = qi.get("track") or ""
+        if not artist and qi and qi.get("artist"):
+            artist = qi["artist"]
+    else:
+        qi_artist = (qi or {}).get("artist") or ""
+        qi_track = (qi or {}).get("track") or ""
+        qi_acount = int((qi or {}).get("artists_count") or 0)
+        cm_artist = (cm or {}).get("artist") or "" if same_uri else ""
+        cm_title = (cm or {}).get("title") or "" if same_uri else ""
+        if qi_track:
+            track = qi_track
+            # Preserve MA's formatted multi-artist string (e.g. "Mrazota x DarkD") when available.
+            if cm_artist and qi_acount != 1:
+                artist = cm_artist
+            else:
+                artist = qi_artist or cm_artist
+        elif cm_title:
+            track = cm_title
+            artist = cm_artist or qi_artist
+        elif cm_artist:
+            artist = cm_artist
+
+    if not (artist or track):
+        return None
+
+    return {
+        "artist": _clean_text(artist, MAX_TEXT_LEN),
+        "track": _clean_text(track, MAX_TEXT_LEN),
+        "uri": eff_uri if is_safe_ma_uri(eff_uri) else "",
+        "item_id": _clean_text(item_id, 120),
+        "favorite": fav if isinstance(fav, bool) else None,
+        "state": eff_state,
+        "track_kind": track_kind,
+        "player_id": pid,
+        "player_name": pname,
+        "queue_id": (queue.get("queue_id") or "") if queue else (player.get("active_source") or pid),
+        "source": "music_assistant",
+        "is_live": True,
+    }
 
 
 class _MAWorker:
@@ -1103,20 +1444,21 @@ class MusicAssistantClient:
             return []
         players: list[dict[str, Any]] = []
         for p in result:
-            if not isinstance(p, dict):
-                continue
-            pid = _clean_text(p.get("player_id"), 120)
-            if not pid:
-                continue
-            players.append({
-                "player_id": pid,
-                "name": _clean_text(p.get("display_name") or p.get("name") or pid, 120),
-                "available": bool(p.get("available", True)),
-                "enabled": bool(p.get("enabled", True)),
-                "state": _clean_text(p.get("state") or "", 40),
-                "provider": _clean_text(p.get("provider") or "", 60),
-            })
+            compact = _compact_ma_player(p)
+            if compact is not None:
+                players.append(compact)
         return players
+
+    def get_player_queues(self, ma_url: str, token: str) -> list[dict[str, Any]]:
+        result = self.call(ma_url, token, "player_queues/all")
+        if not isinstance(result, list):
+            return []
+        queues: list[dict[str, Any]] = []
+        for q in result:
+            compact = _compact_ma_queue(q)
+            if compact is not None:
+                queues.append(compact)
+        return queues
 
     def search_track(self, ma_url: str, token: str, artist: str, track: str, limit: int = 5) -> Optional[dict[str, Any]]:
         query = f"{artist} {track}".strip()
@@ -1257,8 +1599,19 @@ class WaveEngine:
         self._reverse_enabled = False
         self._reverse_stop = threading.Event()
         self._reverse_cond = threading.Condition()
-        self._reverse_pending: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._reverse_pending: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
         self._reverse_thread: Optional[threading.Thread] = None
+        self._live_lock = threading.Lock()
+        self._probe_lock = threading.Lock()
+        self._live_players: dict[str, dict[str, Any]] = {}
+        self._live_queues: dict[str, dict[str, Any]] = {}
+        self._live_player_seq: dict[str, int] = {}
+        self._live_queue_seq: dict[str, int] = {}
+        self._live_seq_counter = 0
+        self._live_probe_at = 0.0
+        self._live_updated_at = 0.0
+        self._live_pinned_player_id = ""
+        self._queues_unavailable = False
         self._init_db()
         if hasattr(self.ma, "set_event_handler"):
             self.ma.set_event_handler(self._on_ma_event)
@@ -1739,6 +2092,7 @@ class WaveEngine:
 
         meta = self._run_write(_write)
         if reset_ma:
+            self._clear_live_cache(reset_queues_flag=True)
             self.ma.reset()
         if self._sync_running:
             self._sync_trigger.set()
@@ -1814,6 +2168,329 @@ class WaveEngine:
     # ------------------------------------------------------------------
     # Feedback & artist weights
     # ------------------------------------------------------------------
+    def _clear_live_cache(self, reset_queues_flag: bool = False) -> None:
+        with self._live_lock:
+            self._live_players.clear()
+            self._live_queues.clear()
+            self._live_player_seq.clear()
+            self._live_queue_seq.clear()
+            self._live_probe_at = 0.0
+            self._live_updated_at = 0.0
+            if reset_queues_flag:
+                self._queues_unavailable = False
+
+    def _evict_live_dict(self, store: dict[str, dict[str, Any]], seq_map: dict[str, int], pinned_key: str = "") -> None:
+        if len(store) <= LIVE_CACHE_MAX_ENTRIES:
+            return
+        candidates = [
+            k for k in list(store.keys())
+            if k != pinned_key and store[k].get("playback_state", store[k].get("state", "")) != "playing"
+        ]
+        while len(store) > LIVE_CACHE_MAX_ENTRIES and candidates:
+            victim = candidates.pop(0)
+            store.pop(victim, None)
+            seq_map.pop(victim, None)
+        # If every cached entry is actively playing, evict oldest non-pinned entries to keep bound.
+        while len(store) > LIVE_CACHE_MAX_ENTRIES:
+            victim = next((k for k in store if k != pinned_key), None)
+            if victim is None:
+                break
+            store.pop(victim, None)
+            seq_map.pop(victim, None)
+
+    def _prune_seq_tombstones(self, store: dict[str, dict[str, Any]], seq_map: dict[str, int], max_age_seq: int = 64) -> None:
+        now_seq = self._live_seq_counter
+        for k in [k for k, v in seq_map.items() if k not in store and (now_seq - v) > max_age_seq]:
+            seq_map.pop(k, None)
+
+    def _can_probe_ma(self, cfg: dict[str, str], eff_token: str) -> tuple[bool, str, str]:
+        if cfg["ma_token"] and not eff_token:
+            return False, "token_origin_mismatch", "Токен MA привязан к другому адресу; введите токен заново"
+        if hasattr(self.ma, "status_snapshot"):
+            snap = self.ma.status_snapshot()
+            if snap.get("circuit_open"):
+                return False, "circuit_open", snap.get("error") or "Music Assistant временно недоступен"
+        return True, "ok", ""
+
+    def _probe_live_state(
+        self,
+        cfg: dict[str, str],
+        eff_token: str,
+        pinned_player_id: str = "",
+        force: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str, str, bool]:
+        """Single-flight coalesced fetch of MA players + queues into bounded live cache.
+
+        Returns (players, queues_by_id, status, error, from_cache).
+        """
+        can_ok, can_status, can_err = self._can_probe_ma(cfg, eff_token)
+        if not can_ok:
+            return [], {}, can_status, can_err, False
+
+        pin_override = pinned_player_id if _is_valid_player_id(pinned_player_id) else ""
+        now = time.monotonic()
+        if not force:
+            with self._live_lock:
+                if self._live_probe_at > 0 and (now - self._live_probe_at) < LIVE_PROBE_COALESCE_SECONDS:
+                    return (
+                        list(self._live_players.values()),
+                        dict(self._live_queues),
+                        "connected",
+                        "",
+                        True,
+                    )
+
+        acquired = self._probe_lock.acquire(timeout=2.0)
+        if not acquired:
+            with self._live_lock:
+                if self._live_updated_at > 0 and (time.monotonic() - self._live_updated_at) <= LIVE_CACHE_TTL_SECONDS:
+                    return (
+                        list(self._live_players.values()),
+                        dict(self._live_queues),
+                        "connected",
+                        "",
+                        True,
+                    )
+            return [], {}, "offline", "Music Assistant перегружен (таймаут ожидания опроса)", False
+
+        try:
+            now = time.monotonic()
+            if not force:
+                with self._live_lock:
+                    if self._live_probe_at > 0 and (now - self._live_probe_at) < LIVE_PROBE_COALESCE_SECONDS:
+                        return (
+                            list(self._live_players.values()),
+                            dict(self._live_queues),
+                            "connected",
+                            "",
+                            True,
+                        )
+
+            with self._live_lock:
+                if pin_override:
+                    self._live_pinned_player_id = pin_override
+                p_seq_before = dict(self._live_player_seq)
+                q_seq_before = dict(self._live_queue_seq)
+                queues_unavail = self._queues_unavailable
+
+            t0 = time.monotonic()
+            try:
+                raw_players = self.ma.get_players(cfg["ma_url"], eff_token)
+            except MusicAssistantError as exc:
+                return [], {}, exc.status, exc.message, False
+
+            players_norm: list[dict[str, Any]] = []
+            for rp in raw_players or []:
+                if isinstance(rp, dict) and rp.get("player_id"):
+                    if rp.get("_compacted") is True:
+                        players_norm.append(dict(rp))
+                    else:
+                        cp = _compact_ma_player(rp)
+                        if cp is not None:
+                            players_norm.append(cp)
+
+            queues_norm: list[dict[str, Any]] = []
+            queues_fetched = False
+            # Skip queue RPC if players/all was slow or queues command unsupported on this connection.
+            if not queues_unavail and hasattr(self.ma, "get_player_queues") and (time.monotonic() - t0) < 3.0:
+                try:
+                    raw_queues = self.ma.get_player_queues(cfg["ma_url"], eff_token)
+                    for rq in raw_queues or []:
+                        if isinstance(rq, dict) and rq.get("queue_id"):
+                            if rq.get("_compacted") is True:
+                                queues_norm.append(dict(rq))
+                            else:
+                                cq = _compact_ma_queue(rq)
+                                if cq is not None:
+                                    queues_norm.append(cq)
+                    queues_fetched = True
+                except MusicAssistantError as exc:
+                    if exc.status in ("auth_required", "auth_error", "circuit_open"):
+                        return [], {}, exc.status, exc.message, False
+                    if exc.status == "ma_error":
+                        with self._live_lock:
+                            self._queues_unavailable = True
+                except Exception:
+                    pass
+
+            done_at = time.monotonic()
+            with self._live_lock:
+                pin = pin_override or self._live_pinned_player_id
+                rpc_pids = set()
+                for p in players_norm:
+                    pid = p["player_id"]
+                    rpc_pids.add(pid)
+                    if self._live_player_seq.get(pid, 0) == p_seq_before.get(pid, 0):
+                        self._live_players[pid] = p
+                for stale_pid in list(self._live_players.keys()):
+                    if stale_pid not in rpc_pids and self._live_player_seq.get(stale_pid, 0) == p_seq_before.get(stale_pid, 0):
+                        self._live_players.pop(stale_pid, None)
+                        self._live_player_seq.pop(stale_pid, None)
+                self._evict_live_dict(self._live_players, self._live_player_seq, pin)
+                self._prune_seq_tombstones(self._live_players, self._live_player_seq)
+
+                if queues_fetched:
+                    rpc_qids = set()
+                    for q in queues_norm:
+                        qid = q["queue_id"]
+                        rpc_qids.add(qid)
+                        if self._live_queue_seq.get(qid, 0) == q_seq_before.get(qid, 0):
+                            self._live_queues[qid] = q
+                    for stale_qid in list(self._live_queues.keys()):
+                        if stale_qid not in rpc_qids and self._live_queue_seq.get(stale_qid, 0) == q_seq_before.get(stale_qid, 0):
+                            self._live_queues.pop(stale_qid, None)
+                            self._live_queue_seq.pop(stale_qid, None)
+                    self._evict_live_dict(self._live_queues, self._live_queue_seq, "")
+                    self._prune_seq_tombstones(self._live_queues, self._live_queue_seq)
+
+                self._live_probe_at = done_at
+                self._live_updated_at = done_at
+                return list(self._live_players.values()), dict(self._live_queues), "connected", "", False
+        finally:
+            self._probe_lock.release()
+
+    def _select_live_track(
+        self,
+        players: list[dict[str, Any]],
+        queues_by_id: dict[str, dict[str, Any]],
+        preferred_player_id: str = "",
+        session_player_id: str = "",
+        allow_other_players: bool = True,
+    ) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+        """Pick live current track and enrich players with compact live playback summaries."""
+        players_by_id = {p["player_id"]: p for p in players if p.get("player_id")}
+        resolved_by_id: dict[str, dict[str, Any]] = {}
+        enriched_players: list[dict[str, Any]] = []
+
+        for p in players:
+            pid = p["player_id"]
+            tr = _resolve_player_track(p, players_by_id, queues_by_id)
+            if tr is not None:
+                resolved_by_id[pid] = tr
+            ep = {
+                "player_id": pid,
+                "name": p.get("name") or pid,
+                "available": bool(p.get("available", True)),
+                "enabled": bool(p.get("enabled", True)),
+                "state": (tr["state"] if tr else (p.get("playback_state") or p.get("state") or "")),
+                "playback_state": (tr["state"] if tr else (p.get("playback_state") or p.get("state") or "")),
+                "provider": p.get("provider") or "",
+                "active_source": p.get("active_source") or "",
+                "synced_to": p.get("synced_to") or "",
+                "current_artist": tr["artist"] if tr else "",
+                "current_track": tr["track"] if tr else "",
+                "track_kind": tr["track_kind"] if tr else "",
+            }
+            enriched_players.append(ep)
+
+        pref = preferred_player_id if _is_valid_player_id(preferred_player_id) else ""
+        sess_pid = session_player_id if _is_valid_player_id(session_player_id) else ""
+
+        def _with_reason(tr: dict[str, Any], reason: str) -> dict[str, Any]:
+            out = dict(tr)
+            out["selection_reason"] = reason
+            return out
+
+        def _ordered_others(exclude: str) -> list[dict[str, Any]]:
+            # Prefer session_player_id, then available+enabled players, deterministically.
+            items = [p for p in players if p["player_id"] != exclude]
+            items.sort(
+                key=lambda p: (
+                    0 if (sess_pid and p["player_id"] == sess_pid) else 1,
+                    0 if p.get("available", True) else 1,
+                    0 if p.get("enabled", True) else 1,
+                )
+            )
+            return items
+
+        if pref:
+            tr_pref = resolved_by_id.get(pref)
+            if tr_pref and tr_pref["state"] == "playing":
+                return _with_reason(tr_pref, "selected_player_playing"), enriched_players
+            if allow_other_players:
+                for p in _ordered_others(pref):
+                    if not p.get("available", True):
+                        continue
+                    tr = resolved_by_id.get(p["player_id"])
+                    if tr and tr["state"] == "playing":
+                        return _with_reason(tr, "active_playing_fallback"), enriched_players
+            if tr_pref and tr_pref["state"] == "paused":
+                return _with_reason(tr_pref, "selected_player_paused"), enriched_players
+            if allow_other_players:
+                for p in _ordered_others(pref):
+                    if not p.get("available", True):
+                        continue
+                    tr = resolved_by_id.get(p["player_id"])
+                    if tr and tr["state"] == "paused":
+                        return _with_reason(tr, "paused_fallback"), enriched_players
+            return None, enriched_players
+
+        if not allow_other_players:
+            return None, enriched_players
+
+        ordered = _ordered_others("")
+        for target_state, reason in (("playing", "active_playing"), ("paused", "active_paused")):
+            for p in ordered:
+                if not p.get("available", True):
+                    continue
+                tr = resolved_by_id.get(p["player_id"])
+                if tr and tr["state"] == target_state:
+                    return _with_reason(tr, reason), enriched_players
+        return None, enriched_players
+
+    def _resolve_live_track_for_feedback(
+        self,
+        profile_id: int,
+        conn_sess_player_id: str,
+        player_id: str = "",
+        player_name: str = "",
+    ) -> tuple[Optional[dict[str, Any]], str, str]:
+        """Resolve live MA track for feedback without falling back to another speaker when player_id is explicit."""
+        cfg = self._get_raw_settings()
+        eff_token = self._effective_ma_token(cfg)
+        can_ok, can_status, _ = self._can_probe_ma(cfg, eff_token)
+        if not can_ok:
+            return None, can_status, ""
+
+        pid_req = player_id if _is_valid_player_id(player_id) else ""
+        # Force fresh MA probe on feedback to prevent double-staleness between poll cache and action.
+        players, queues_by_id, st, _, from_cache = self._probe_live_state(
+            cfg,
+            eff_token,
+            pinned_player_id=pid_req or conn_sess_player_id,
+            force=True,
+        )
+        if st != "connected":
+            return None, st, ""
+
+        source_tag = "cache" if from_cache else "live"
+        eff_pid = pid_req
+        if not eff_pid and player_name:
+            want = normalize_key(_clean_text(player_name, 120))
+            for p in players:
+                if normalize_key(p.get("name") or "") == want or normalize_key(p.get("player_id") or "") == want:
+                    eff_pid = p["player_id"]
+                    break
+
+        if eff_pid:
+            # Strict mode: NEVER substitute a different speaker for explicit player_id feedback.
+            tr, _ = self._select_live_track(
+                players,
+                queues_by_id,
+                preferred_player_id=eff_pid,
+                allow_other_players=False,
+            )
+            return tr, source_tag, eff_pid
+
+        tr, _ = self._select_live_track(
+            players,
+            queues_by_id,
+            preferred_player_id="",
+            session_player_id=conn_sess_player_id,
+            allow_other_players=True,
+        )
+        return tr, source_tag, (tr["player_id"] if tr else "")
+
     def record_feedback(
         self,
         profile: Any,
@@ -1822,6 +2499,10 @@ class WaveEngine:
         track: str = "",
         mood: str = "",
         sync_to_ma: bool = True,
+        player_id: str = "",
+        player_name: str = "",
+        expected_uri: str = "",
+        allow_session_fallback: Optional[bool] = None,
     ) -> dict[str, Any]:
         act = normalize_key(action)
         if act not in ALLOWED_FEEDBACK_ACTIONS:
@@ -1829,16 +2510,94 @@ class WaveEngine:
         artist_c = _clean_text(artist)
         track_c = _clean_text(track)
         mood_c = _clean_text(mood, 60)
+        pid_c = _clean_text(player_id, 120)
+        pname_c = _clean_text(player_name, 120)
+        exp_uri_c = _clean_text(expected_uri, 512)
+        if exp_uri_c and not is_safe_ma_uri(exp_uri_c):
+            raise ValueError("Недопустимый expected_uri")
+        if pid_c and not _is_valid_player_id(pid_c):
+            raise ValueError("Некорректный player_id")
+        if allow_session_fallback is None:
+            allow_fb = not bool(pid_c)
+        else:
+            allow_fb = bool(allow_session_fallback)
         now = _utc_now()
 
+        resolved_source = "explicit"
+        resolved_uri = ""
+        resolved_pid = ""
+        resolved_pname = ""
+        live_track: Optional[dict[str, Any]] = None
+
+        if not artist_c or not track_c:
+            def _read_sess(c: sqlite3.Connection) -> tuple[int, str]:
+                prof = self._resolve_profile(c, profile)
+                sess = c.execute(
+                    "SELECT player_id FROM wave_sessions WHERE profile_id = ?",
+                    (prof["id"],),
+                ).fetchone()
+                return prof["id"], (sess["player_id"] if sess else "")
+
+            prof_id, sess_pid = self._run_read(_read_sess)
+            live_track, live_src, _ = self._resolve_live_track_for_feedback(
+                prof_id,
+                sess_pid,
+                player_id=pid_c,
+                player_name=pname_c,
+            )
+            if live_track is not None:
+                if live_track.get("track_kind") == "radio":
+                    raise ValueError("Радиопоток нельзя оценить как трек")
+                if exp_uri_c:
+                    live_uri_norm = _normalize_ma_uri(live_track.get("uri") or "")
+                    exp_uri_norm = _normalize_ma_uri(exp_uri_c)
+                    if not live_uri_norm or live_uri_norm != exp_uri_norm:
+                        raise TrackConflictError(
+                            "track_changed",
+                            "Трек в Music Assistant уже сменился — обновите статус и повторите действие",
+                            current_track=live_track,
+                        )
+                if live_track.get("artist") and live_track.get("track"):
+                    artist_c = live_track["artist"]
+                    track_c = live_track["track"]
+                    resolved_source = live_src if live_src in ("live", "cache") else "live"
+                    resolved_uri = live_track.get("uri") or ""
+                    resolved_pid = live_track.get("player_id") or ""
+                    resolved_pname = live_track.get("player_name") or ""
+                else:
+                    raise TrackConflictError(
+                        "live_track_incomplete",
+                        "Не удалось определить исполнителя текущего трека в Music Assistant",
+                        current_track=live_track,
+                    )
+            elif not allow_fb:
+                raise TrackConflictError(
+                    "live_track_unavailable",
+                    "Сейчас на выбранной колонке ничего не играет в Music Assistant",
+                    current_track=None,
+                )
+            elif exp_uri_c:
+                raise TrackConflictError(
+                    "track_changed",
+                    "Воспроизведение в Music Assistant уже остановлено — обновите статус",
+                    current_track=None,
+                )
+
         def _write(c: sqlite3.Connection) -> dict[str, Any]:
+            nonlocal resolved_source
             prof = self._resolve_profile(c, profile)
             pid = prof["id"]
             a = artist_c
             t = track_c
             if not a or not t:
+                if not allow_fb:
+                    raise TrackConflictError(
+                        "live_track_unavailable",
+                        "Не удалось определить текущий трек в Music Assistant",
+                        current_track=live_track,
+                    )
                 sess = c.execute(
-                    "SELECT current_artist, current_track FROM wave_sessions WHERE profile_id = ?",
+                    "SELECT current_artist, current_track, current_uri FROM wave_sessions WHERE profile_id = ?",
                     (pid,),
                 ).fetchone()
                 if sess:
@@ -1846,6 +2605,8 @@ class WaveEngine:
                         a = sess["current_artist"]
                     if not t:
                         t = sess["current_track"]
+                    if a and t and resolved_source == "explicit":
+                        resolved_source = "session_fallback"
             if not a or not t:
                 raise ValueError("Не указаны artist/track и нет активного трека в профиле")
 
@@ -1877,11 +2638,15 @@ class WaveEngine:
                 "artist": a,
                 "track": t,
                 "artist_weight": round(new_w, 2),
+                "resolved_track_source": resolved_source,
+                "resolved_uri": resolved_uri if is_safe_ma_uri(resolved_uri) else "",
+                "resolved_player_id": resolved_pid,
+                "resolved_player_name": resolved_pname,
             }
 
         res = self._run_write(_write)
         if act == "like" and sync_to_ma:
-            if self._enqueue_reverse_favorite(res["artist"], res["track"]):
+            if self._enqueue_reverse_favorite(res["artist"], res["track"], uri_hint=resolved_uri):
                 res["ma_favorite_sync"] = "queued"
             else:
                 res["ma_favorite_sync"] = "skipped"
@@ -1905,11 +2670,49 @@ class WaveEngine:
             return
         event_name = str(msg.get("event") or "")
         if event_name == "_ws_disconnected":
+            self._clear_live_cache(reset_queues_flag=True)
             if not self._sync_stop.is_set():
                 self._sync_trigger.set()
             return
         data = msg.get("data")
-        object_id = str(msg.get("object_id") or "")
+        object_id = _clean_text(msg.get("object_id") or "", 120)
+        if event_name in ("player_updated", "player_added"):
+            cp = _compact_ma_player(data)
+            if cp is not None:
+                with self._live_lock:
+                    pid = cp["player_id"]
+                    prev = self._live_players.get(pid)
+                    sig_changed = prev is None or _player_semantic_sig(prev) != _player_semantic_sig(cp)
+                    self._live_players[pid] = cp
+                    if sig_changed:
+                        self._live_seq_counter += 1
+                        self._live_player_seq[pid] = self._live_seq_counter
+                    self._live_updated_at = time.monotonic()
+                    self._evict_live_dict(self._live_players, self._live_player_seq, self._live_pinned_player_id)
+            return
+        if event_name == "player_removed":
+            pid = object_id or (_clean_text(data.get("player_id"), 120) if isinstance(data, dict) else "")
+            if pid:
+                with self._live_lock:
+                    self._live_players.pop(pid, None)
+                    self._live_seq_counter += 1
+                    self._live_player_seq[pid] = self._live_seq_counter
+                    self._live_updated_at = time.monotonic()
+            return
+        if event_name == "queue_updated":
+            cq = _compact_ma_queue(data, fallback_queue_id=object_id)
+            if cq is not None:
+                with self._live_lock:
+                    qid = cq["queue_id"]
+                    prev = self._live_queues.get(qid)
+                    sig_changed = prev is None or _queue_semantic_sig(prev) != _queue_semantic_sig(cq)
+                    self._live_queues[qid] = cq
+                    if sig_changed:
+                        self._live_seq_counter += 1
+                        self._live_queue_seq[qid] = self._live_seq_counter
+                    self._live_updated_at = time.monotonic()
+                    self._evict_live_dict(self._live_queues, self._live_queue_seq, "")
+            return
         if _is_ma_track_event(event_name, data, object_id):
             with self._sync_state_lock:
                 self._last_ws_event_at = _utc_now()
@@ -1951,20 +2754,21 @@ class WaveEngine:
         if rev_th is not None and rev_th is not threading.current_thread():
             rev_th.join(timeout=4.0)
 
-    def _enqueue_reverse_favorite(self, artist: str, track: str) -> bool:
+    def _enqueue_reverse_favorite(self, artist: str, track: str, uri_hint: str = "") -> bool:
         with self._sync_state_lock:
             enabled = self._reverse_enabled
         if not enabled or self._reverse_stop.is_set():
             return False
+        safe_hint = uri_hint if is_safe_ma_uri(uri_hint) else ""
         t_key = make_track_key(artist, track)
         with self._reverse_cond:
             if t_key in self._reverse_pending:
                 self._reverse_pending.move_to_end(t_key)
-                self._reverse_pending[t_key] = (artist, track)
+                self._reverse_pending[t_key] = (artist, track, safe_hint)
             else:
                 if len(self._reverse_pending) >= MA_REVERSE_QUEUE_MAX:
                     return False
-                self._reverse_pending[t_key] = (artist, track)
+                self._reverse_pending[t_key] = (artist, track, safe_hint)
             self._reverse_cond.notify()
         return True
 
@@ -1997,7 +2801,7 @@ class WaveEngine:
 
         return self._run_read(_read)
 
-    def _push_favorite_to_ma(self, artist: str, track: str) -> bool:
+    def _push_favorite_to_ma(self, artist: str, track: str, uri_hint: str = "") -> bool:
         """Best-effort push of a local like to MA favorites using server-side URI resolution only."""
         cfg = self._get_raw_settings()
         eff_token = self._effective_ma_token(cfg)
@@ -2019,7 +2823,9 @@ class WaveEngine:
 
         if self._run_read(_already_active):
             return True
-        uri = self._lookup_local_safe_uri(artist, track)
+        uri = uri_hint if is_safe_ma_uri(uri_hint) else ""
+        if not uri:
+            uri = self._lookup_local_safe_uri(artist, track)
         if not uri:
             try:
                 found = self.ma.search_track(cfg["ma_url"], eff_token, artist, track)
@@ -2044,8 +2850,8 @@ class WaveEngine:
                     self._reverse_cond.wait(timeout=1.0)
                 if self._reverse_stop.is_set():
                     return
-                _, (artist, track) = self._reverse_pending.popitem(last=False)
-            self._push_favorite_to_ma(artist, track)
+                _, (artist, track, uri_hint) = self._reverse_pending.popitem(last=False)
+            self._push_favorite_to_ma(artist, track, uri_hint=uri_hint)
 
     def _sync_worker_loop(self) -> None:
         # Initial sync at startup establishes persistent WS listener and catches missed likes.
@@ -2930,8 +3736,16 @@ class WaveEngine:
         # Record skip only once we know a replacement candidate exists.
         if skip_current:
             try:
-                self.record_feedback(prof["name"], "skip", mood=mood, sync_to_ma=False)
-            except ValueError:
+                self.record_feedback(
+                    prof["name"],
+                    "skip",
+                    mood=mood,
+                    sync_to_ma=False,
+                    player_id=eff_player_id,
+                    player_name=eff_player_name,
+                    allow_session_fallback=True,
+                )
+            except (ValueError, TrackConflictError):
                 pass
 
         # Weighted pick among top-3 so wave feels alive without dropping relevance.
@@ -3044,28 +3858,15 @@ class WaveEngine:
             "playback": playback_res,
         }
 
-    def get_status(self, profile: Any = None, probe_ma: bool = True) -> dict[str, Any]:
+    def get_status(
+        self,
+        profile: Any = None,
+        probe_ma: bool = True,
+        player_id: str = "",
+        force_probe: bool = False,
+    ) -> dict[str, Any]:
         cfg = self._get_raw_settings()
         eff_token = self._effective_ma_token(cfg)
-        ma_status = "unknown"
-        ma_error = ""
-        players: list[dict[str, Any]] = []
-
-        if cfg["ma_token"] and not eff_token:
-            ma_status = "token_origin_mismatch"
-            ma_error = "Токен MA привязан к другому адресу; введите токен заново"
-        elif probe_ma:
-            try:
-                players = self.ma.get_players(cfg["ma_url"], eff_token)
-                ma_status = "connected"
-            except MusicAssistantError as exc:
-                ma_status = exc.status
-                ma_error = exc.message
-        else:
-            snap = self.ma.status_snapshot()
-            ma_status = snap["status"]
-            ma_error = snap["error"]
-
         profiles = self.list_profiles()
         selected_profile = None
         if profile is not None and str(profile).strip() != "":
@@ -3074,6 +3875,57 @@ class WaveEngine:
                 if p["name"].casefold() == want or str(p["id"]) == want:
                     selected_profile = p
                     break
+        sess_player_id = ""
+        if selected_profile and isinstance(selected_profile.get("session"), dict):
+            sess_player_id = selected_profile["session"].get("player_id") or ""
+
+        pref_pid = _clean_text(player_id, 120)
+        if pref_pid and not _is_valid_player_id(pref_pid):
+            pref_pid = ""
+
+        ma_status = "unknown"
+        ma_error = ""
+        live_source = "none"
+        raw_players: list[dict[str, Any]] = []
+        queues_by_id: dict[str, dict[str, Any]] = {}
+
+        if cfg["ma_token"] and not eff_token:
+            ma_status = "token_origin_mismatch"
+            ma_error = "Токен MA привязан к другому адресу; введите токен заново"
+            live_source = "token_origin_mismatch"
+        elif probe_ma:
+            raw_players, queues_by_id, ma_status, ma_error, from_cache = self._probe_live_state(
+                cfg,
+                eff_token,
+                pinned_player_id=pref_pid or sess_player_id,
+                force=force_probe,
+            )
+            if ma_status == "connected":
+                live_source = "cache" if from_cache else "ma_live"
+            else:
+                live_source = ma_status
+        else:
+            snap = self.ma.status_snapshot()
+            ma_status = snap["status"]
+            ma_error = snap["error"]
+            with self._live_lock:
+                fresh = self._live_updated_at > 0 and (time.monotonic() - self._live_updated_at) <= LIVE_CACHE_TTL_SECONDS
+                if fresh and not snap.get("circuit_open"):
+                    raw_players = list(self._live_players.values())
+                    queues_by_id = dict(self._live_queues)
+                    live_source = "cache"
+                else:
+                    live_source = ma_status if ma_status != "unknown" else "cache_empty"
+
+        current_track, players = self._select_live_track(
+            raw_players,
+            queues_by_id,
+            preferred_player_id=pref_pid,
+            session_player_id=sess_player_id,
+            allow_other_players=True,
+        )
+        if current_track is None and live_source in ("ma_live", "cache"):
+            live_source = "ma_idle"
 
         rec_source = "deezer+listenbrainz+lastfm" if cfg["lastfm_api_key"] else "deezer+listenbrainz"
         return {
@@ -3087,6 +3939,10 @@ class WaveEngine:
             "recommendation_source": rec_source,
             "free_providers": ["deezer", "listenbrainz"],
             "players": players,
+            "selected_player_id": pref_pid or (current_track["player_id"] if current_track else sess_player_id),
+            "current_track": current_track,
+            "live_source": live_source,
+            "from_cache": live_source == "cache",
             "profiles": profiles,
             "selected_profile": selected_profile,
             "ma_sync": self.get_ma_sync_status(),

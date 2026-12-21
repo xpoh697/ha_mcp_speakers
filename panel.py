@@ -11,7 +11,7 @@ import urllib.parse
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from wave_engine import WaveEngine
+from wave_engine import TrackConflictError, WaveEngine
 
 SPEAKERS_FILE = "/data/speakers.json"
 DEFAULT_SPEAKERS_FILE = "/app/speakers.json"
@@ -632,7 +632,7 @@ HTML_PAGE = """<!doctype html>
       <div class="row">
         <div>
           <label>Колонка / плеер Music Assistant</label>
-          <select id="wPlayer"></select>
+          <select id="wPlayer" onchange="onWavePlayerChange()"></select>
         </div>
         <div>
           <label>Настроение / тег (необязательно)</label>
@@ -652,9 +652,9 @@ HTML_PAGE = """<!doctype html>
       <div class="btn-row">
         <button class="primary" onclick="waveStart()">▶ Запустить волну</button>
         <button onclick="waveNext()">⏭ Следующий</button>
-        <button onclick="waveFeedback('like')">👍 Лайк</button>
-        <button class="danger" onclick="waveFeedback('dislike')">👎 Дизлайк</button>
-        <button onclick="waveAddCurrentToPlaylist()">+ В выбранный плейлист</button>
+        <button id="wLikeBtn" onclick="waveFeedback('like')">👍 Лайк</button>
+        <button id="wDislikeBtn" class="danger" onclick="waveFeedback('dislike')">👎 Дизлайк</button>
+        <button id="wAddPlBtn" onclick="waveAddCurrentToPlaylist()">+ В выбранный плейлист</button>
         <button id="wSyncFavBtn" onclick="waveSyncFavorites()">↻ Синхронизировать ❤️</button>
       </div>
       <div id="wToast" class="toast"></div>
@@ -725,7 +725,12 @@ function clearToast() {
 async function api(url, opts={}) {
   const res = await fetch(url.startsWith('/') ? '.' + url : url, opts);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const err = new Error(data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -951,7 +956,50 @@ async function removeSpeaker() {
 refreshAll();
 
 let activeTab = 'speakers';
-let waveState = { profiles: [], players: [], playlists: [], selectedProfile: 'Дом', selectedPlaylistId: null };
+let waveState = {
+  profiles: [],
+  players: [],
+  playlists: [],
+  selectedProfile: 'Дом',
+  selectedPlaylistId: null,
+  selectedPlayerId: '',
+  currentTrack: null,
+  maStatus: 'unknown',
+  liveSource: 'none',
+  pollTimer: null,
+  pollDelay: 5000,
+  refreshInFlight: false,
+  refreshSeq: 0,
+  abortCtrl: null,
+};
+
+function stopWavePolling() {
+  if (waveState.pollTimer) {
+    clearTimeout(waveState.pollTimer);
+    waveState.pollTimer = null;
+  }
+}
+
+function scheduleWavePolling(delayMs) {
+  stopWavePolling();
+  if (activeTab !== 'wave') return;
+  waveState.pollDelay = delayMs;
+  waveState.pollTimer = setTimeout(() => {
+    waveState.pollTimer = null;
+    if (activeTab !== 'wave') return;
+    if (document.hidden) {
+      scheduleWavePolling(5000);
+      return;
+    }
+    waveRefreshStatus({force: false});
+  }, delayMs);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && activeTab === 'wave') {
+    waveRefreshStatus({force: false});
+  }
+});
 
 function switchTab(tab) {
   activeTab = tab;
@@ -959,7 +1007,13 @@ function switchTab(tab) {
   document.getElementById('tabWave').style.display = tab === 'wave' ? 'block' : 'none';
   document.getElementById('tabBtnSpeakers').className = 'tab-btn' + (tab === 'speakers' ? ' active' : '');
   document.getElementById('tabBtnWave').className = 'tab-btn' + (tab === 'wave' ? ' active' : '');
-  if (tab === 'wave') waveRefresh();
+  if (tab === 'wave') {
+    waveRefresh();
+  } else {
+    stopWavePolling();
+    if (waveState.abortCtrl) { waveState.abortCtrl.abort(); waveState.abortCtrl = null; }
+    waveState.refreshInFlight = false;
+  }
 }
 
 function refreshCurrentTab() {
@@ -992,14 +1046,21 @@ function renderWaveProfiles() {
       waveState.selectedProfile = p.name;
       waveState.selectedPlaylistId = null;
       renderWaveProfiles();
-      renderWaveSelectedProfile();
+      renderWaveSelectedProfile(true);
       waveLoadPlaylists();
     });
     box.appendChild(btn);
   });
 }
 
-function renderWaveSelectedProfile() {
+function setWaveActionButtonsDisabled(disabled) {
+  ['wLikeBtn', 'wDislikeBtn', 'wAddPlBtn'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !!disabled;
+  });
+}
+
+function renderWaveSelectedProfile(fillInputs = false) {
   const p = (waveState.profiles || []).find(x => x.name === waveState.selectedProfile);
   const stLine = document.getElementById('wStatsLine');
   const curTrack = document.getElementById('wCurrentTrack');
@@ -1008,32 +1069,55 @@ function renderWaveSelectedProfile() {
     stLine.textContent = '';
     curTrack.textContent = '—';
     curMeta.textContent = '';
+    setWaveActionButtonsDisabled(false);
     return;
   }
   const s = p.stats || {};
   stLine.textContent = `Лайков: ${s.likes || 0} · Дизлайков: ${s.dislikes || 0} · Прослушано: ${s.plays || 0}`;
   const sess = p.session;
-  if (sess && (sess.current_artist || sess.current_track)) {
-    curTrack.textContent = `${sess.current_artist || ''} — ${sess.current_track || ''}`.trim();
-    const parts = [];
-    if (sess.player_name) parts.push('Плеер: ' + sess.player_name);
-    if (sess.source) parts.push('Источник: ' + sess.source);
-    if (sess.mood) parts.push('Настроение: ' + sess.mood);
-    curMeta.textContent = parts.join(' · ');
+  if (fillInputs && sess) {
     if (!document.getElementById('wSeed').value && sess.seed) {
       document.getElementById('wSeed').value = sess.seed;
     }
     if (!document.getElementById('wMood').value && sess.mood) {
       document.getElementById('wMood').value = sess.mood;
     }
-    if (sess.player_id) {
-      const sel = document.getElementById('wPlayer');
-      for (let i = 0; i < sel.options.length; i++) {
-        if (sel.options[i].value === sess.player_id) { sel.value = sess.player_id; break; }
-      }
+  }
+
+  const ct = waveState.currentTrack;
+  if (ct && ct.is_live && (ct.artist || ct.track)) {
+    const titleText = (ct.artist && ct.track)
+      ? `${ct.artist} — ${ct.track}`
+      : (ct.track || ct.artist);
+    curTrack.textContent = titleText;
+    const parts = [];
+    if (ct.state === 'playing') parts.push('▶ Играет');
+    else if (ct.state === 'paused') parts.push('⏸ На паузе');
+    else if (ct.state) parts.push(ct.state);
+    if (ct.player_name) parts.push('Плеер: ' + ct.player_name);
+    if (ct.track_kind === 'radio') parts.push('Радио');
+    parts.push('Источник: Music Assistant');
+    if (ct.selection_reason === 'active_playing_fallback' || ct.selection_reason === 'paused_fallback') {
+      parts.push('(выбранная колонка не играет)');
     }
+    curMeta.textContent = parts.join(' · ');
+    setWaveActionButtonsDisabled(ct.track_kind === 'radio');
+    return;
+  }
+
+  setWaveActionButtonsDisabled(false);
+  if (sess && (sess.current_artist || sess.current_track)) {
+    curTrack.textContent = `${sess.current_artist || ''} — ${sess.current_track || ''}`.trim();
+    const parts = ['Последний трек волны'];
+    if (waveState.maStatus === 'connected') parts.push('сейчас в MA ничего не играет');
+    if (sess.player_name) parts.push('Плеер: ' + sess.player_name);
+    if (sess.source) parts.push('Источник: ' + sess.source);
+    if (sess.mood) parts.push('Настроение: ' + sess.mood);
+    curMeta.textContent = parts.join(' · ');
   } else {
-    curTrack.textContent = 'Трек ещё не выбран';
+    curTrack.textContent = waveState.maStatus === 'connected'
+      ? 'Сейчас в Music Assistant ничего не играет'
+      : 'Трек ещё не выбран';
     curMeta.textContent = (p.top_artists && p.top_artists.length)
       ? 'Любимые: ' + p.top_artists.map(a => a.artist).join(', ')
       : '';
@@ -1042,9 +1126,18 @@ function renderWaveSelectedProfile() {
 
 function renderWavePlayers() {
   const sel = document.getElementById('wPlayer');
-  const prev = sel.value;
-  clearChildren(sel);
   const players = waveState.players || [];
+  let chosen = waveState.selectedPlayerId || sel.value || '';
+  const sig = players.map(p => `${p.player_id}|${p.name}|${p.available}|${p.playback_state}`).join('\n');
+  if (players.length && sel.dataset.sig === sig && sel.options.length === players.length) {
+    if (chosen && players.some(p => p.player_id === chosen)) {
+      sel.value = chosen;
+      waveState.selectedPlayerId = chosen;
+    }
+    return;
+  }
+  sel.dataset.sig = sig;
+  clearChildren(sel);
   if (!players.length) {
     const opt = document.createElement('option');
     opt.value = '';
@@ -1055,10 +1148,84 @@ function renderWavePlayers() {
   players.forEach(p => {
     const opt = document.createElement('option');
     opt.value = p.player_id;
-    opt.textContent = p.name + (p.available ? '' : ' (недоступен)');
+    let label = p.name;
+    if (p.playback_state === 'playing') label = '▶ ' + label;
+    else if (p.playback_state === 'paused') label = '⏸ ' + label;
+    if (!p.available) label += ' (недоступен)';
+    opt.textContent = label;
     sel.appendChild(opt);
   });
-  if (prev && players.some(p => p.player_id === prev)) sel.value = prev;
+  if (!chosen || !players.some(p => p.player_id === chosen)) {
+    const ct = waveState.currentTrack;
+    const prof = (waveState.profiles || []).find(x => x.name === waveState.selectedProfile);
+    const sessPid = prof && prof.session ? prof.session.player_id : '';
+    if (ct && ct.is_live && ct.player_id && players.some(p => p.player_id === ct.player_id)) {
+      chosen = ct.player_id;
+    } else if (sessPid && players.some(p => p.player_id === sessPid)) {
+      chosen = sessPid;
+    } else {
+      const playing = players.find(p => p.playback_state === 'playing' && p.available);
+      const avail = players.find(p => p.available);
+      chosen = (playing || avail || players[0]).player_id;
+    }
+  }
+  sel.value = chosen;
+  waveState.selectedPlayerId = chosen;
+}
+
+function onWavePlayerChange() {
+  const sel = document.getElementById('wPlayer');
+  waveState.selectedPlayerId = sel ? (sel.value || '') : '';
+  waveRefreshStatus({force: true});
+}
+
+function applyWaveStatus(st, fillInputs = false) {
+  waveState.profiles = st.profiles || [];
+  waveState.players = st.players || [];
+  waveState.currentTrack = st.current_track || null;
+  waveState.maStatus = st.ma_status || 'unknown';
+  waveState.liveSource = st.live_source || 'none';
+  updateWavePills(st);
+  renderWavePlayers();
+  renderWaveProfiles();
+  renderWaveSelectedProfile(fillInputs);
+}
+
+function waveStatusUrl() {
+  const params = new URLSearchParams();
+  if (waveState.selectedProfile) params.set('profile', waveState.selectedProfile);
+  if (waveState.selectedPlayerId) params.set('player_id', waveState.selectedPlayerId);
+  params.set('probe', '1');
+  return '/api/wave/status?' + params.toString();
+}
+
+async function waveRefreshStatus({force = false} = {}) {
+  if (!force && waveState.refreshInFlight) return;
+  if (waveState.abortCtrl) {
+    waveState.abortCtrl.abort();
+    waveState.abortCtrl = null;
+    waveState.refreshInFlight = false;
+  }
+  const seq = ++waveState.refreshSeq;
+  const ctrl = new AbortController();
+  waveState.abortCtrl = ctrl;
+  waveState.refreshInFlight = true;
+  try {
+    const st = await api(waveStatusUrl(), {signal: ctrl.signal});
+    if (seq !== waveState.refreshSeq) return;
+    applyWaveStatus(st, false);
+    scheduleWavePolling(5000);
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== waveState.refreshSeq) return;
+    const nextDelay = Math.min(60000, Math.max(15000, (waveState.pollDelay || 5000) * 3));
+    scheduleWavePolling(nextDelay);
+  } finally {
+    if (waveState.abortCtrl === ctrl) {
+      waveState.refreshInFlight = false;
+      waveState.abortCtrl = null;
+    }
+  }
 }
 
 function updateWavePills(st) {
@@ -1116,17 +1283,22 @@ function renderWaveFavProfiles(selected) {
 }
 
 async function waveRefresh() {
+  if (waveState.abortCtrl) {
+    waveState.abortCtrl.abort();
+    waveState.abortCtrl = null;
+    waveState.refreshInFlight = false;
+  }
+  const seq = ++waveState.refreshSeq;
+  const ctrl = new AbortController();
+  waveState.abortCtrl = ctrl;
+  waveState.refreshInFlight = true;
   try {
     const [st, cfg] = await Promise.all([
-      api('/api/wave/status'),
-      api('/api/wave/settings'),
+      api(waveStatusUrl(), {signal: ctrl.signal}),
+      api('/api/wave/settings', {signal: ctrl.signal}),
     ]);
-    waveState.profiles = st.profiles || [];
-    waveState.players = st.players || [];
-    updateWavePills(st);
-    renderWavePlayers();
-    renderWaveProfiles();
-    renderWaveSelectedProfile();
+    if (seq !== waveState.refreshSeq) return;
+    applyWaveStatus(st, true);
     renderWaveFavProfiles(cfg.ma_favorite_profile || 'Дом');
     document.getElementById('wCfgMaUrl').value = cfg.ma_url || '';
     document.getElementById('wCfgMaTokenStatus').textContent = cfg.has_ma_token
@@ -1135,8 +1307,18 @@ async function waveRefresh() {
     document.getElementById('wCfgLfmStatus').textContent = cfg.has_lastfm_api_key ? '(сохранён)' : '(не задан)';
     document.getElementById('wCfgSyncInterval').value = (cfg.ma_sync_interval_seconds ?? 300);
     await waveLoadPlaylists();
+    scheduleWavePolling(5000);
   } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== waveState.refreshSeq) return;
     wToast(e.message, false);
+    const nextDelay = Math.min(60000, Math.max(15000, (waveState.pollDelay || 5000) * 3));
+    scheduleWavePolling(nextDelay);
+  } finally {
+    if (waveState.abortCtrl === ctrl) {
+      waveState.refreshInFlight = false;
+      waveState.abortCtrl = null;
+    }
   }
 }
 
@@ -1260,19 +1442,42 @@ async function waveOpenPlaylist(id, name) {
 
 async function waveAddCurrentToPlaylist() {
   if (!waveState.selectedPlaylistId) { wToast('Сначала выберите плейлист', false); return; }
-  const p = (waveState.profiles || []).find(x => x.name === waveState.selectedProfile);
-  const sess = p && p.session;
-  if (!sess || !sess.current_artist || !sess.current_track) {
-    wToast('Нет текущего трека для добавления', false);
-    return;
+  const ct = waveState.currentTrack;
+  let artist = '';
+  let track = '';
+  let uri = '';
+  let source = 'wave';
+  if (ct && ct.is_live) {
+    if (ct.track_kind === 'radio') {
+      wToast('Радиопоток нельзя добавить как трек', false);
+      return;
+    }
+    artist = ct.artist || '';
+    track = ct.track || '';
+    uri = ct.uri || '';
+    source = 'music_assistant';
+    if (!artist || !track) {
+      wToast('Не удалось определить исполнителя текущего трека MA', false);
+      return;
+    }
+  } else {
+    const p = (waveState.profiles || []).find(x => x.name === waveState.selectedProfile);
+    const sess = p && p.session;
+    if (!sess || !sess.current_artist || !sess.current_track) {
+      wToast('Нет текущего трека для добавления', false);
+      return;
+    }
+    artist = sess.current_artist;
+    track = sess.current_track;
+    uri = sess.current_uri || '';
   }
   try {
     await api('/api/wave/playlists/' + encodeURIComponent(waveState.selectedPlaylistId) + '/items', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({artist: sess.current_artist, track: sess.current_track, uri: sess.current_uri || '', source: 'wave'})
+      body: JSON.stringify({artist, track, uri, source})
     });
-    wToast('Добавлено в плейлист', true);
+    wToast(`Добавлено: ${artist} — ${track}`, true);
     await waveOpenPlaylist(waveState.selectedPlaylistId);
   } catch (e) {
     wToast(e.message, false);
@@ -1330,19 +1535,36 @@ async function waveNext() {
 
 async function waveFeedback(action) {
   try {
+    const ct = waveState.currentTrack;
+    const payload = {
+      profile: waveState.selectedProfile,
+      action,
+      mood: document.getElementById('wMood').value.trim(),
+    };
+    if (ct && ct.is_live) {
+      if (ct.track_kind === 'radio') {
+        wToast('Радиопоток нельзя оценить как трек', false);
+        return;
+      }
+      payload.player_id = ct.player_id || '';
+      if (ct.uri) payload.expected_uri = ct.uri;
+      payload.allow_session_fallback = false;
+    } else {
+      payload.allow_session_fallback = true;
+    }
     const res = await api('/api/wave/feedback', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        profile: waveState.selectedProfile,
-        action,
-        mood: document.getElementById('wMood').value.trim(),
-      })
+      body: JSON.stringify(payload)
     });
-    wToast(`${action === 'like' ? 'Лайк' : 'Дизлайк'}: ${res.artist} — ${res.track} (вес: ${res.artist_weight})`, true);
-    await waveRefresh();
+    const srcNote = res.resolved_track_source === 'session_fallback' ? ' [последний трек волны]' : '';
+    wToast(`${action === 'like' ? 'Лайк' : 'Дизлайк'}: ${res.artist} — ${res.track} (вес: ${res.artist_weight})${srcNote}`, true);
+    await waveRefreshStatus({force: true});
   } catch (e) {
     wToast(e.message, false);
+    if (e && e.status === 409) {
+      await waveRefreshStatus({force: true});
+    }
   }
 }
 
@@ -1499,8 +1721,9 @@ class Handler(BaseHTTPRequestHandler):
         eng = get_wave_engine()
         if path == "/api/wave/status":
             profile = (qs.get("profile") or [None])[0]
+            player_id = (qs.get("player_id") or [""])[0]
             probe = (qs.get("probe") or ["1"])[0] != "0"
-            return self._json(200, eng.get_status(profile=profile, probe_ma=probe))
+            return self._json(200, eng.get_status(profile=profile, probe_ma=probe, player_id=player_id))
         if path == "/api/wave/profiles":
             return self._json(200, {"profiles": eng.list_profiles()})
         if path == "/api/wave/settings":
@@ -1563,12 +1786,18 @@ class Handler(BaseHTTPRequestHandler):
             if not _check_rate_limit(f"fb:{ip}", 60, 60.0):
                 return self._json(429, {"error": "Слишком много оценок"})
             body = self._read_json(require_json_ct=True)
+            raw_allow_fb = body.get("allow_session_fallback")
+            allow_fb = None if raw_allow_fb is None else bool(raw_allow_fb)
             res = eng.record_feedback(
                 profile=body.get("profile") or "Дом",
                 action=body.get("action") or "",
                 artist=body.get("artist") or "",
                 track=body.get("track") or "",
                 mood=body.get("mood") or "",
+                player_id=body.get("player_id") or "",
+                player_name=body.get("player_name") or "",
+                expected_uri=body.get("expected_uri") or "",
+                allow_session_fallback=allow_fb,
             )
             return self._json(200, res)
         if path == "/api/wave/sync_favorites":
@@ -1625,6 +1854,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:",
@@ -1683,6 +1913,8 @@ class Handler(BaseHTTPRequestHandler):
                 handled = self._handle_wave_post(path)
                 if handled is not None:
                     return handled
+            except TrackConflictError as exc:
+                return self._json(409, {"error": exc.message, "status": exc.status, "current_track": exc.current_track})
             except LookupError as exc:
                 return self._json(404, {"error": str(exc)})
             except ValueError as exc:

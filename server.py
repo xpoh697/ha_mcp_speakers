@@ -364,12 +364,18 @@ def tool_wave_feedback(args):
         return {"success": False, "error": "action must be one of: like, dislike, skip"}
     track = _wave_clean_str(args.get("track"), 160)
     artist = _wave_clean_str(args.get("artist"), 160)
+    player_id = _wave_clean_str(args.get("player_id"), 120)
+    player_name = _wave_clean_str(args.get("player_name"), 120)
     payload = {
         "profile": profile,
         "action": action,
         "track": track,
         "artist": artist,
     }
+    if player_id:
+        payload["player_id"] = player_id
+    if player_name:
+        payload["player_name"] = player_name
     res = _wave_panel_request("POST", "/api/wave/feedback", body=payload, timeout=10)
     if res.get("success") is False:
         return res
@@ -384,7 +390,7 @@ TOOLS_DEF = [
     {"name": "ha_call_service", "description": "Call allowlisted light/switch/climate service", "inputSchema": {"type": "object", "properties": {"domain": {"type": "string"}, "service": {"type": "string"}, "entity_id": {"type": "string"}, "data": {"type": "object"}}, "required": ["domain", "service", "entity_id"]}},
     {"name": "wave_status", "description": "Get local My Wave status, profiles, and Music Assistant state", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}}},
     {"name": "wave_start", "description": "Start local My Wave recommendations for a family profile (defaults to Дом)", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string", "default": "Дом"}, "player_name": {"type": "string"}, "query": {"type": "string"}, "seed": {"type": "string"}, "mood": {"type": "string"}}}},
-    {"name": "wave_feedback", "description": "Record like/dislike/skip feedback for current or specified My Wave track", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}, "action": {"type": "string", "enum": ["like", "dislike", "skip"]}, "track": {"type": "string"}, "artist": {"type": "string"}}, "required": ["profile", "action"]}},
+    {"name": "wave_feedback", "description": "Record like/dislike/skip feedback for currently playing Music Assistant track (or specified artist/track)", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}, "action": {"type": "string", "enum": ["like", "dislike", "skip"]}, "track": {"type": "string"}, "artist": {"type": "string"}, "player_id": {"type": "string"}, "player_name": {"type": "string"}}, "required": ["profile", "action"]}},
 ]
 
 HANDLERS = {
