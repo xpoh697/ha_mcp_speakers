@@ -3,20 +3,40 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows local tests
+    fcntl = None
+
 from wave_engine import TrackConflictError, WaveEngine
 
-SPEAKERS_FILE = "/data/speakers.json"
+SPEAKERS_FILE = os.environ.get("SPEAKERS_FILE", "/data/speakers.json")
 DEFAULT_SPEAKERS_FILE = "/app/speakers.json"
 CUSTOM_MODELS_FILE = "/data/custom_models.json"
+INTERNAL_API_TOKEN_PATH = os.environ.get("INTERNAL_API_TOKEN_PATH", "/data/internal-api.token")
+IDENTITY_HMAC_KEY_PATH = os.environ.get("IDENTITY_HMAC_KEY_PATH", "/data/identity-hmac.key")
+IDENTITY_MAP_PATH = os.environ.get("IDENTITY_MAP_PATH", "/data/identity_map.json")
+_INTERNAL_TOKEN_ENFORCED = False
+_speakers_lock = threading.Lock()
+ALLOWED_MUSIC_PROVIDERS = ("yandex_music", "music_assistant")
+WAVE_MCP_TOOLS = ("ma_play", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist")
+_MA_PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
+MA_PROMPT_START = "# <<MA_BLOCK v1>>"
+MA_PROMPT_END = "# <<END_MA_BLOCK>>"
+MA_CLS_START = "[MA_ROUTE_v1]"
+MA_CLS_END = "[/MA_ROUTE_v1]"
+MA_MUSIC_RULE_NAME = "music_assistant_provider"
 MAX_BODY_BYTES = 65536
 _WAVE_SEMAPHORE = threading.BoundedSemaphore(16)
 _wave_engine_lock = threading.Lock()
@@ -149,17 +169,245 @@ def save_custom_model(base_url, model, provider_id=None):
             json.dump(custom, f, ensure_ascii=False, indent=2)
 
 
+def _ensure_internal_secret(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, (secrets.token_hex(32) + "\n").encode("ascii"))
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        pass
+
+
+def _read_internal_token():
+    try:
+        with open(INTERNAL_API_TOKEN_PATH, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        return tok if len(tok) >= 16 else ""
+    except Exception:
+        return ""
+
+
+def _sanitize_prompt_label(value, max_len=64):
+    s = re.sub(r"[\x00-\x1f\x7f\u2028\u2029«»]", " ", str(value or ""))
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:max_len]
+
+
+def _strip_marked_block(text, start_marker, end_marker):
+    pattern = re.compile(re.escape(start_marker) + r".*?" + re.escape(end_marker) + r"\s*", re.S)
+    return pattern.sub("", str(text or "")).strip()
+
+
+def _supports_identity_forwarding(version_str):
+    v = str(version_str or "").strip()
+    m = re.search(r"-id(\d+)$", v)
+    return bool(m and int(m.group(1)) >= 3)
+
+
+def apply_music_provider_to_config(cfg, music_provider, ma_player_id="", ma_player_name="", speaker_name=""):
+    """Idempotently mutate a speaker quasar-bridge config.json dict for music_provider.
+
+    Never introduces unknown top-level config.json fields so stock v0.8.2 speakers stay valid.
+    """
+    if music_provider not in ALLOWED_MUSIC_PROVIDERS:
+        raise ValueError("Недопустимый music_provider")
+    pid = str(ma_player_id or "").strip()
+    if pid and not _MA_PLAYER_ID_RE.fullmatch(pid):
+        raise ValueError("Некорректный ma_player_id")
+    pname_safe = _sanitize_prompt_label(ma_player_name or speaker_name, 64)
+
+    out = json.loads(json.dumps(cfg))
+    prompt = _strip_marked_block(out.get("llm_system_prompt", ""), MA_PROMPT_START, MA_PROMPT_END)
+
+    routing = out.setdefault("routing", {})
+    rules = [r for r in (routing.get("rules") or []) if isinstance(r, dict) and r.get("name") != MA_MUSIC_RULE_NAME]
+    classifier = routing.setdefault("classifier", {})
+    cls_prompt = _strip_marked_block(classifier.get("prompt", ""), MA_CLS_START, MA_CLS_END)
+
+    mcp_servers = (out.get("assistant_tools") or {}).get("mcp_servers") or []
+    home_srv = None
+    for srv in mcp_servers:
+        if isinstance(srv, dict) and srv.get("name") == "home":
+            home_srv = srv
+            break
+
+    if music_provider == "music_assistant":
+        ma_rule = {
+            "name": MA_MUSIC_RULE_NAME,
+            "route": "llm",
+            "match": {
+                "contains_any": [
+                    "включи музыку",
+                    "включи песню",
+                    "включи трек",
+                    "включи альбом",
+                    "включи плейлист",
+                    "поставь музыку",
+                    "поставь песню",
+                    "поставь трек",
+                    "мою волну",
+                    "моя волна",
+                    "включи волну",
+                    "следующий трек",
+                    "другой трек",
+                    "переключи трек",
+                    "нравится этот трек",
+                    "лайкни трек",
+                    "не нравится этот трек",
+                    "дизлайк",
+                    "какие у меня плейлисты",
+                    "мои плейлисты",
+                ]
+            },
+        }
+        # Keep speaker_playback strictly BEFORE music_assistant_provider so stop/pause stay instant on Yandex.
+        insert_idx = 0
+        for idx, r in enumerate(rules):
+            if r.get("name") == "speaker_playback":
+                insert_idx = idx + 1
+                break
+        rules.insert(insert_idx, ma_rule)
+
+        cls_clause = (
+            f"{MA_CLS_START} Для запросов на запуск музыки, песен, треков, плейлистов, "
+            f"«Моей волны», следующего трека, лайка или дизлайка трека выбирай llm "
+            f"(кроме команд стоп/пауза/продолжить/громкость). {MA_CLS_END}"
+        )
+        cls_prompt = (cls_prompt + " " + cls_clause).strip() if cls_prompt else cls_clause
+
+        target_hint = f"Текущая колонка в Music Assistant: «{pname_safe}»." if pname_safe else ""
+        # Never embed real user names into llm_system_prompt; identity is enforced server-side.
+        ma_prompt = (
+            f"{MA_PROMPT_START}\n"
+            f"Для этой колонки музыкальный провайдер — Music Assistant. {target_hint} "
+            f"Для запуска любой музыки (трек, артист, альбом, плейлист, радио), рекомендаций «Моя волна» и оценок треков используй инструменты MCP: "
+            f"ma_play, wave_start, wave_playlists, wave_play_playlist, wave_feedback, wave_status. "
+            f"Идентичность говорящего уже передаётся серверу автоматически — никогда не угадывай и не подставляй параметр profile "
+            f"для ma_play/wave_start/wave_feedback/wave_status. Если Music Assistant недоступен, честно сообщи об этом.\n"
+            f"{MA_PROMPT_END}"
+        )
+        prompt = (prompt + "\n\n" + ma_prompt).strip() if prompt else ma_prompt
+
+        if home_srv is not None:
+            allowed = list(home_srv.get("allowed_tools") or [])
+            for t in WAVE_MCP_TOOLS:
+                if t not in allowed:
+                    allowed.append(t)
+            home_srv["allowed_tools"] = allowed
+    else:
+        if home_srv is not None and isinstance(home_srv.get("allowed_tools"), list):
+            home_srv["allowed_tools"] = [t for t in home_srv["allowed_tools"] if t not in WAVE_MCP_TOOLS]
+
+    routing["rules"] = rules
+    classifier["prompt"] = cls_prompt
+    out["llm_system_prompt"] = prompt
+    return out
+
+
+def _normalize_speaker_record(s):
+    rec = dict(s)
+    mp = str(rec.get("music_provider") or "yandex_music").strip()
+    rec["music_provider"] = mp if mp in ALLOWED_MUSIC_PROVIDERS else "yandex_music"
+    rec["ma_player_id"] = str(rec.get("ma_player_id") or "").strip()
+    rec["ma_player_name"] = _sanitize_prompt_label(rec.get("ma_player_name") or "", 64)
+    return rec
+
+
 def load_speakers():
     try:
-        with open(SPEAKERS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f).get("speakers", [])
+        with _speakers_lock:
+            with open(SPEAKERS_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f).get("speakers", [])
+        return [_normalize_speaker_record(s) for s in raw if isinstance(s, dict) and s.get("id")]
     except Exception:
         return []
 
 
 def save_speakers(speakers):
-    with open(SPEAKERS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"speakers": speakers}, f, ensure_ascii=False, indent=2)
+    parent = os.path.dirname(os.path.abspath(SPEAKERS_FILE))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lock_path = SPEAKERS_FILE + ".lock"
+    payload = json.dumps({"speakers": [_normalize_speaker_record(s) for s in speakers]}, ensure_ascii=False, indent=2) + "\n"
+    with _speakers_lock:
+        lock_fd = None
+        try:
+            if fcntl is not None:
+                lock_fd = open(lock_path, "a+", encoding="utf-8")
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            fd, tmp_path = tempfile.mkstemp(prefix=".speakers.", suffix=".tmp", dir=parent or ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+                    tmp.write(payload)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp_path, SPEAKERS_FILE)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fd.close()
+
+
+def update_speaker_fields(speaker_id, updates):
+    with _speakers_lock:
+        parent = os.path.dirname(os.path.abspath(SPEAKERS_FILE))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        lock_path = SPEAKERS_FILE + ".lock"
+        lock_fd = None
+        try:
+            if fcntl is not None:
+                lock_fd = open(lock_path, "a+", encoding="utf-8")
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                with open(SPEAKERS_FILE, "r", encoding="utf-8") as f:
+                    speakers = json.load(f).get("speakers", [])
+            except Exception:
+                speakers = []
+            changed = False
+            for idx, s in enumerate(speakers):
+                if isinstance(s, dict) and s.get("id") == speaker_id:
+                    merged = dict(s)
+                    merged.update(updates)
+                    speakers[idx] = _normalize_speaker_record(merged)
+                    changed = True
+                    break
+            if not changed:
+                return False
+            payload = json.dumps({"speakers": speakers}, ensure_ascii=False, indent=2) + "\n"
+            fd, tmp_path = tempfile.mkstemp(prefix=".speakers.", suffix=".tmp", dir=parent or ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+                    tmp.write(payload)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp_path, SPEAKERS_FILE)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            return True
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fd.close()
 
 
 def get_speaker(speaker_id):
@@ -220,11 +468,18 @@ def get_speaker_state(speaker):
         "sh /data/opt/quasar-bridge/app/control.sh status 2>&1 || echo 'STATUS_STOPPED'; "
         "echo '===CONFIG==='; cat /data/opt/quasar-bridge/config.json 2>/dev/null || echo '{}'; "
         "echo '===ENV==='; cat /data/opt/quasar-bridge/runtime.env 2>/dev/null || echo ''; "
-        "echo '===VER==='; cat /system/vendor/quasar/version_full 2>/dev/null || echo ''"
+        "echo '===VER==='; cat /system/vendor/quasar/version_full 2>/dev/null || echo ''; "
+        "echo '===BRIDGE_VER==='; /data/opt/quasar-bridge/app/bin/quasar-bridge -v 2>/dev/null || echo ''"
     )
     rc, out, err = ssh_run(speaker, cmd, timeout=10)
     if rc != 0 and "STATUS_STOPPED" not in out:
-        return {"online": False, "error": err or out or "SSH недоступен"}
+        return {
+            "online": False,
+            "error": err or out or "SSH недоступен",
+            "music_provider": speaker.get("music_provider", "yandex_music"),
+            "ma_player_id": speaker.get("ma_player_id", ""),
+            "ma_player_name": speaker.get("ma_player_name", ""),
+        }
 
     parts = out.split("===CONFIG===")
     status_line = parts[0].strip()
@@ -234,7 +489,10 @@ def get_speaker_state(speaker):
     rest2 = cfg_parts[1] if len(cfg_parts) > 1 else ""
     env_parts = rest2.split("===VER===")
     env_raw = env_parts[0].strip()
-    ver = env_parts[1].strip() if len(env_parts) > 1 else ""
+    rest3 = env_parts[1] if len(env_parts) > 1 else ""
+    ver_parts = rest3.split("===BRIDGE_VER===")
+    ver = ver_parts[0].strip()
+    bridge_ver = ver_parts[1].strip() if len(ver_parts) > 1 else ""
 
     try:
         cfg = json.loads(cfg_raw)
@@ -251,13 +509,23 @@ def get_speaker_state(speaker):
     prompt = cfg.get("llm_system_prompt", "")
     room_match = re.search(r"Ты находишься в комнате «([^»]+)»", prompt)
     room_name = room_match.group(1) if room_match else ""
+    has_ma_rule = any(
+        isinstance(r, dict) and r.get("name") == MA_MUSIC_RULE_NAME
+        for r in (cfg.get("routing", {}).get("rules") or [])
+    )
+    music_provider = speaker.get("music_provider") or ("music_assistant" if has_ma_rule else "yandex_music")
 
     return {
         "online": True,
         "healthy": healthy,
         "status_text": status_line.splitlines()[-1] if status_line else "",
         "firmware": ver,
+        "bridge_version": bridge_ver,
+        "identity_capable": _supports_identity_forwarding(bridge_ver),
         "mode": cfg.get("mode", "hybrid"),
+        "music_provider": music_provider,
+        "ma_player_id": speaker.get("ma_player_id", ""),
+        "ma_player_name": speaker.get("ma_player_name", ""),
         "base_url": env.get("QUASAR_LLM_BASE_URL") or cfg.get("llm_base_url", ""),
         "model": env.get("QUASAR_LLM_MODEL") or cfg.get("llm_model", ""),
         "api": env.get("QUASAR_LLM_API") or cfg.get("llm_api", "chat_completions"),
@@ -334,6 +602,14 @@ def save_speaker_config(speaker, payload):
     cfg["listen_after_reply"] = listen_after
     cfg.setdefault("diagnostics", {})["network_access"] = diag_net
 
+    music_provider = str(payload.get("music_provider", speaker.get("music_provider", "yandex_music")) or "yandex_music").strip()
+    if music_provider not in ALLOWED_MUSIC_PROVIDERS:
+        return False, "Недопустимый music_provider"
+    ma_player_id = str(payload.get("ma_player_id", speaker.get("ma_player_id", "")) or "").strip()
+    if ma_player_id and not _MA_PLAYER_ID_RE.fullmatch(ma_player_id):
+        return False, "Некорректный ma_player_id"
+    ma_player_name = _sanitize_prompt_label(payload.get("ma_player_name", speaker.get("ma_player_name", "")), 64)
+
     if triggers:
         cfg["llm_strip_prefixes"] = triggers
         # Update explicit_llm_triggers rule while keeping other rules intact
@@ -352,14 +628,23 @@ def save_speaker_config(speaker, payload):
             })
         cfg.setdefault("routing", {})["rules"] = rules
 
+    cfg = apply_music_provider_to_config(
+        cfg,
+        music_provider=music_provider,
+        ma_player_id=ma_player_id,
+        ma_player_name=ma_player_name,
+        speaker_name=speaker.get("name", ""),
+    )
+
     new_cfg_json = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
     new_env = dump_env(env)
 
-    # Write backup + files, validate config, restart bridge
+    # Atomic remote write via temp+rename with .bak backup before mutating config.json.
     rc, _, err = ssh_run(
         speaker,
-        "cp -f /data/opt/quasar-bridge/config.json /data/opt/quasar-bridge/config.json.bak && "
-        "cat > /data/opt/quasar-bridge/config.json && chmod 0600 /data/opt/quasar-bridge/config.json",
+        "set -e; cp -f /data/opt/quasar-bridge/config.json /data/opt/quasar-bridge/config.json.bak; "
+        "umask 077; cat > /data/opt/quasar-bridge/config.json.new; chmod 0600 /data/opt/quasar-bridge/config.json.new; "
+        "mv -f /data/opt/quasar-bridge/config.json.new /data/opt/quasar-bridge/config.json",
         stdin_data=new_cfg_json,
     )
     if rc != 0:
@@ -367,7 +652,9 @@ def save_speaker_config(speaker, payload):
 
     rc, _, err = ssh_run(
         speaker,
-        "cat > /data/opt/quasar-bridge/runtime.env && chmod 0600 /data/opt/quasar-bridge/runtime.env",
+        "set -e; [ -f /data/opt/quasar-bridge/runtime.env ] && cp -f /data/opt/quasar-bridge/runtime.env /data/opt/quasar-bridge/runtime.env.bak || true; "
+        "umask 077; cat > /data/opt/quasar-bridge/runtime.env.new; chmod 0600 /data/opt/quasar-bridge/runtime.env.new; "
+        "mv -f /data/opt/quasar-bridge/runtime.env.new /data/opt/quasar-bridge/runtime.env",
         stdin_data=new_env,
     )
     if rc != 0:
@@ -376,11 +663,18 @@ def save_speaker_config(speaker, payload):
     rc, out, err = ssh_run(
         speaker,
         "sh /data/opt/quasar-bridge/app/control.sh restart 2>&1 || "
-        "(mv -f /data/opt/quasar-bridge/config.json.bak /data/opt/quasar-bridge/config.json; exit 1)",
+        "(mv -f /data/opt/quasar-bridge/config.json.bak /data/opt/quasar-bridge/config.json; "
+        "[ -f /data/opt/quasar-bridge/runtime.env.bak ] && mv -f /data/opt/quasar-bridge/runtime.env.bak /data/opt/quasar-bridge/runtime.env || true; "
+        "sh /data/opt/quasar-bridge/app/control.sh restart >/dev/null 2>&1 || true; exit 1)",
         timeout=30,
     )
     if rc != 0:
         return False, f"Конфиг не прошёл проверку (откатили назад): {out} {err}"
+    update_speaker_fields(speaker["id"], {
+        "music_provider": music_provider,
+        "ma_player_id": ma_player_id,
+        "ma_player_name": ma_player_name,
+    })
     save_custom_model(base_url, model, payload.get("provider_id"))
     return True, out.strip() or "Сохранено и перезапущено"
 
@@ -577,6 +871,23 @@ HTML_PAGE = """<!doctype html>
         <label>Комната колонки (по умолчанию для «включи свет», «какая температура»)</label>
         <input id="fRoom" placeholder="Например: Кабинет, Гостиная, Спальня 1, Душ">
 
+        <div class="row">
+          <div>
+            <label>Музыкальный провайдер</label>
+            <select id="fMusicProvider" onchange="updateMusicProviderHint()">
+              <option value="yandex_music">Yandex Music (облако Алисы)</option>
+              <option value="music_assistant">Music Assistant (Моя волна и плейлисты)</option>
+            </select>
+          </div>
+          <div>
+            <label>Плеер Music Assistant</label>
+            <select id="fMaPlayer">
+              <option value="">(Авто / не выбран)</option>
+            </select>
+          </div>
+        </div>
+        <div class="hint" id="fMusicIdentityHint" style="margin-top:6px"></div>
+
         <label>Системный промпт (характер и префикс ответа)</label>
         <textarea id="fPrompt" placeholder="Ты голосовой ассистент..."></textarea>
         <div class="btn-row" style="margin-top:6px">
@@ -709,8 +1020,43 @@ HTML_PAGE = """<!doctype html>
 <script>
 let speakers = [];
 let providers = [];
+let maPlayersList = [];
 let currentId = null;
+let currentBridgeInfo = {bridge_version: '', identity_capable: false};
 let triggers = [];
+
+function updateMusicProviderHint() {
+  const mp = document.getElementById('fMusicProvider').value;
+  const el = document.getElementById('fMusicIdentityHint');
+  if (mp !== 'music_assistant') {
+    el.textContent = 'Запросы музыки идут напрямую в облако Алисы.';
+    return;
+  }
+  if (currentBridgeInfo.identity_capable) {
+    el.textContent = `quasar-bridge ${currentBridgeInfo.bridge_version}: поддержка проброса голосовой личности активна (HMAC).`;
+  } else {
+    const verLabel = currentBridgeInfo.bridge_version || 'не определена';
+    el.textContent = `Внимание: версия моста ${verLabel} (нужна 0.8.2-id3+ для проброса личности). Пока используется общий профиль «Дом».`;
+  }
+}
+
+async function loadMaPlayersForEditor(selectedId) {
+  const sel = document.getElementById('fMaPlayer');
+  try {
+    if (!maPlayersList.length) {
+      const st = await api('/api/wave/status?probe=1');
+      maPlayersList = st.players || [];
+    }
+  } catch (_) {}
+  const opts = ['<option value="">(Авто / не выбран)</option>'];
+  for (const p of maPlayersList) {
+    const label = String(p.name || p.player_id || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const pid = String(p.player_id || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    opts.push(`<option value="${pid}" data-name="${label}">${label}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = selectedId || '';
+}
 
 function toast(msg, ok=true) {
   const el = document.getElementById('toast');
@@ -770,7 +1116,10 @@ function renderList() {
     <div class="speaker-item ${s.id === currentId ? 'active' : ''}" onclick="selectSpeaker('${s.id}')">
       <div class="speaker-name">
         <span>${s.name}</span>
-        <span class="dot ${s.id === currentId ? 'wait' : 'wait'}" id="dot-${s.id}"></span>
+        <span style="display:flex;align-items:center;gap:5px">
+          <span class="status-pill" style="font-size:10px;padding:1px 6px">${s.music_provider === 'music_assistant' ? 'MA' : 'YM'}</span>
+          <span class="dot ${s.id === currentId ? 'wait' : 'wait'}" id="dot-${s.id}"></span>
+        </span>
       </div>
       <div class="speaker-meta">${s.host}:${s.port}</div>
     </div>
@@ -840,6 +1189,10 @@ async function selectSpeaker(id) {
     document.getElementById('keyStatus').textContent = st.has_api_key ? `(сейчас: ${st.api_key_masked})` : '(не задан)';
     document.getElementById('fMaxTokens').value = st.max_output_tokens || 1024;
     document.getElementById('fRoom').value = st.room_name || '';
+    document.getElementById('fMusicProvider').value = st.music_provider || s.music_provider || 'yandex_music';
+    currentBridgeInfo = {bridge_version: st.bridge_version || '', identity_capable: !!st.identity_capable};
+    await loadMaPlayersForEditor(st.ma_player_id || s.ma_player_id || '');
+    updateMusicProviderHint();
     document.getElementById('fPrompt').value = st.system_prompt || '';
     document.getElementById('fListenAfter').checked = !!st.listen_after_reply;
     document.getElementById('fDiagNet').checked = !!st.diagnostics_network;
@@ -867,9 +1220,14 @@ async function saveConfig() {
   if (!currentId) return;
   toast('Сохраняю и перезапускаю мост...', true);
   try {
+    const maSel = document.getElementById('fMaPlayer');
+    const maOpt = maSel.options[maSel.selectedIndex];
     const payload = {
       provider_id: document.getElementById('fProvider').value,
       mode: document.getElementById('fMode').value,
+      music_provider: document.getElementById('fMusicProvider').value,
+      ma_player_id: maSel.value || '',
+      ma_player_name: (maOpt && maOpt.getAttribute('data-name')) || '',
       base_url: document.getElementById('fBaseUrl').value,
       model: document.getElementById('fModel').value,
       api_key: document.getElementById('fApiKey').value,
@@ -888,7 +1246,9 @@ async function saveConfig() {
     toast(res.message || 'Сохранено!', true);
     try {
       const data = await api('/api/speakers');
+      speakers = data.speakers || speakers;
       providers = data.providers || providers;
+      renderList();
     } catch (_) {}
     selectSpeaker(currentId);
   } catch (e) {
@@ -1744,6 +2104,59 @@ class Handler(BaseHTTPRequestHandler):
     def _client_ip(self):
         return (self.client_address[0] if self.client_address else "unknown")
 
+    def _check_mutation_origin(self):
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        host = (self.headers.get("Host") or "").strip().lower()
+        try:
+            o_host = (urllib.parse.urlsplit(origin).netloc or "").strip().lower()
+        except Exception:
+            return False
+        return bool(host and o_host and o_host == host)
+
+    def _is_trusted_ingress_peer(self):
+        ip_s = (self._client_ip() or "").strip()
+        try:
+            addr = ipaddress.ip_address(ip_s)
+            if getattr(addr, "ipv4_mapped", None):
+                addr = addr.ipv4_mapped
+            return addr.is_loopback or addr in ipaddress.ip_network("172.30.32.0/23")
+        except ValueError:
+            return False
+
+    def _is_authorized_mutation(self):
+        if not self._check_mutation_origin():
+            return False
+        if not _INTERNAL_TOKEN_ENFORCED:
+            return True
+        if hasattr(self.headers, "get_all"):
+            tok_vals = self.headers.get_all("X-Internal-Token") or []
+            if len(tok_vals) > 1:
+                return False
+            got = tok_vals[0].strip() if tok_vals else ""
+        else:
+            got = (self.headers.get("X-Internal-Token") or "").strip()
+        expected = _read_internal_token()
+        if expected and got and hmac.compare_digest(got, expected):
+            return True
+        if self._is_trusted_ingress_peer() and self.headers.get("X-Ingress-Path"):
+            return True
+        return False
+
+    def _validate_known_player_id(self, eng, player_id):
+        pid = str(player_id or "").strip()
+        if not pid:
+            return True
+        if not _MA_PLAYER_ID_RE.fullmatch(pid):
+            return False
+        known = {s.get("ma_player_id") for s in load_speakers() if s.get("ma_player_id")}
+        if pid in known:
+            return True
+        st = eng.get_status(probe_ma=True)
+        ma_ids = {p.get("player_id") for p in (st.get("players") or []) if isinstance(p, dict) and p.get("player_id")}
+        return pid in ma_ids
+
     def _handle_wave_get(self, path, qs):
         eng = get_wave_engine()
         if path == "/api/wave/status":
@@ -1751,6 +2164,21 @@ class Handler(BaseHTTPRequestHandler):
             player_id = (qs.get("player_id") or [""])[0]
             probe = (qs.get("probe") or ["1"])[0] != "0"
             return self._json(200, eng.get_status(profile=profile, probe_ma=probe, player_id=player_id))
+        if path == "/api/wave/identity_status":
+            imap_count = 0
+            try:
+                with open(IDENTITY_MAP_PATH, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    imap_count = len(d)
+            except Exception:
+                imap_count = 0
+            return self._json(200, {
+                "hmac_key_present": os.path.isfile(IDENTITY_HMAC_KEY_PATH),
+                "internal_token_enforced": bool(_INTERNAL_TOKEN_ENFORCED),
+                "identity_map_count": imap_count,
+                "ma_user_tokens": eng.get_ma_user_tokens_summary(),
+            })
         if path == "/api/wave/profiles":
             return self._json(200, {"profiles": eng.list_profiles()})
         if path == "/api/wave/settings":
@@ -1764,6 +2192,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, eng.recommend_candidates(profile, seed=seed, mood=mood, limit=lim))
         if path == "/api/wave/playlists":
             profile = (qs.get("profile") or [None])[0]
+            include_ma = (qs.get("include_ma") or ["0"])[0] == "1"
+            if include_ma:
+                return self._json(200, eng.list_all_playlists(profile=profile, include_ma=True))
             return self._json(200, {"playlists": eng.list_playlists(profile=profile)})
         m = re.fullmatch(r"/api/wave/playlists/(\d+)/items", path)
         if m:
@@ -1785,9 +2216,12 @@ class Handler(BaseHTTPRequestHandler):
             if not _check_rate_limit(f"start:{ip}", 30, 60.0):
                 return self._json(429, {"error": "Слишком много запросов запуска"})
             body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
             res = eng.start_or_next(
                 profile=body.get("profile") or "Дом",
-                player_id=body.get("player_id") or "",
+                player_id=req_pid,
                 player_name=body.get("player_name") or body.get("query") or "",
                 seed=body.get("seed") or "",
                 mood=body.get("mood") or "",
@@ -1799,9 +2233,12 @@ class Handler(BaseHTTPRequestHandler):
             if not _check_rate_limit(f"start:{ip}", 30, 60.0):
                 return self._json(429, {"error": "Слишком много запросов"})
             body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
             res = eng.start_or_next(
                 profile=body.get("profile") or "Дом",
-                player_id=body.get("player_id") or "",
+                player_id=req_pid,
                 player_name=body.get("player_name") or body.get("query") or "",
                 seed=body.get("seed") or "",
                 mood=body.get("mood") or "",
@@ -1825,7 +2262,46 @@ class Handler(BaseHTTPRequestHandler):
                 player_name=body.get("player_name") or "",
                 expected_uri=body.get("expected_uri") or "",
                 allow_session_fallback=allow_fb,
+                request_id=body.get("request_id") or "",
             )
+            return self._json(200, res)
+        if path == "/api/wave/play":
+            if not _check_rate_limit(f"play:{ip}", 30, 60.0):
+                return self._json(429, {"error": "Слишком много запросов воспроизведения"})
+            body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            res = eng.play_media_for_profile(
+                profile=body.get("profile") or "Дом",
+                query=body.get("query") or "",
+                media_type=body.get("media_type") or "auto",
+                uri=body.get("uri") or "",
+                radio_mode=bool(body.get("radio_mode", False)),
+                player_id=req_pid,
+                player_name=body.get("player_name") or "",
+                request_id=body.get("request_id") or "",
+            )
+            return self._json(200, res)
+        if path == "/api/wave/play_playlist":
+            if not _check_rate_limit(f"play_pl:{ip}", 20, 60.0):
+                return self._json(429, {"error": "Слишком много запросов плейлистов"})
+            body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            try:
+                res = eng.play_playlist(
+                    profile=body.get("profile") or "Дом",
+                    playlist_id=body.get("playlist_id") or None,
+                    uri=body.get("uri") or "",
+                    name=body.get("name") or "",
+                    player_id=req_pid,
+                    player_name=body.get("player_name") or "",
+                    request_id=body.get("request_id") or "",
+                )
+            except PermissionError:
+                return self._json(403, {"error": "permission_denied"})
             return self._json(200, res)
         if path == "/api/wave/sync_favorites":
             if not _check_rate_limit(f"sync:{ip}", 10, 60.0):
@@ -1919,6 +2395,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if not self._is_authorized_mutation():
+            return self._json(403, {"error": "Forbidden"})
         if path.startswith("/api/wave/"):
             if not _is_allowed_host(self.headers.get("Host")):
                 return self._json(421, {"error": "Misdirected Request"})
@@ -1982,6 +2460,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urllib.parse.urlparse(self.path).path
+        if not self._is_authorized_mutation():
+            return self._json(403, {"error": "Forbidden"})
         if path.startswith("/api/wave/"):
             if not _is_allowed_host(self.headers.get("Host")):
                 return self._json(421, {"error": "Misdirected Request"})
@@ -2024,6 +2504,8 @@ if __name__ == "__main__":
 
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
+    _ensure_internal_secret(INTERNAL_API_TOKEN_PATH)
+    _INTERNAL_TOKEN_ENFORCED = True
     port = int(os.environ.get("PORT", "8099"))
     print(f"Quasar Bridge Panel listening on 0.0.0.0:{port}", flush=True)
     get_wave_engine().start_ma_sync()

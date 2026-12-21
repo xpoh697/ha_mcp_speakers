@@ -1,19 +1,52 @@
 import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
+import hashlib
 import hmac
 import json
 import os
+import re
+import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import websockets
 
 OPTIONS_PATH = "/data/options.json"
 WAVE_PANEL_URL = os.environ.get("WAVE_PANEL_URL", "http://127.0.0.1:8099").rstrip("/")
+IDENTITY_HMAC_KEY_PATH = os.environ.get("IDENTITY_HMAC_KEY_PATH", "/data/identity-hmac.key")
+IDENTITY_MAP_PATH = os.environ.get("IDENTITY_MAP_PATH", "/data/identity_map.json")
+INTERNAL_API_TOKEN_PATH = os.environ.get("INTERNAL_API_TOKEN_PATH", "/data/internal-api.token")
+SPEAKERS_PATH = os.environ.get("SPEAKERS_PATH", "/data/speakers.json")
 MAX_MCP_BODY_BYTES = 131072
 ALLOWED_WAVE_ACTIONS = {"like", "dislike", "skip"}
+IDENTITY_MAX_SKEW_SECONDS = 60
+IDENTITY_NONCE_TTL_SECONDS = 120
+IDENTITY_NONCE_MAX = 4096
+
+_QUASAR_HEADER_NAMES = (
+    "X-Quasar-Speaker-Id",
+    "X-Quasar-User-Id",
+    "X-Quasar-User-Type",
+    "X-Quasar-User-Tag",
+    "X-Quasar-User-Confidence",
+    "X-Quasar-Identity-Ts",
+    "X-Quasar-Identity-Nonce",
+    "X-Quasar-Identity-Sig",
+)
+_USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_SPEAKER_ID_RE = re.compile(r"^[a-z0-9_-]{1,48}$")
+_USER_TAG_RE = re.compile(r"^[0-9a-f]{12}$")
+_NONCE_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_SIG_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_nonce_lock = threading.Lock()
+_nonce_cache = OrderedDict()
 
 ALLOWED_SERVICES = {
     "light": {"turn_on", "turn_off", "toggle"},
@@ -55,6 +88,238 @@ HA_TOKEN = OPTS["ha_token"]
 SECRET_PATH = OPTS["secret_path"]
 ALLOWED_READ_DOMAINS = set(OPTS.get("allowed_read_domains") or ["sensor", "binary_sensor", "light", "switch", "cover", "climate", "weather", "media_player", "fan", "humidifier", "vacuum", "scene", "input_boolean", "person", "calendar", "todo"])
 CACHE_TTL = int(OPTS.get("cache_ttl_seconds") or 15)
+IDENTITY_FORWARDING_ENABLED = bool(OPTS.get("identity_forwarding_enabled", True))
+ALLOW_CROSS_PROFILE = bool(OPTS.get("allow_cross_profile", False))
+
+
+@dataclass
+class IdentityContext:
+    forwarded: bool = False
+    profile: str = "Дом"
+    user_id: str = ""
+    user_type: str = ""
+    user_tag: str = ""
+    confidence: str = ""
+    speaker_id: str = ""
+    nonce: str = ""
+    kill_switch: bool = False
+    identity_unmapped: bool = False
+
+
+def _ensure_secret_file(path, min_bytes=32):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, (secrets.token_hex(min_bytes) + "\n").encode("ascii"))
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        pass
+
+
+def _read_secret_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+        return val if len(val) >= 16 else ""
+    except Exception:
+        return ""
+
+
+def _load_identity_map(path=None):
+    target = path or IDENTITY_MAP_PATH
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k).strip(): str(v).strip()
+            for k, v in raw.items()
+            if isinstance(k, str) and _USER_ID_RE.fullmatch(k.strip()) and isinstance(v, str) and v.strip()
+        }
+    except Exception:
+        return {}
+
+
+def _load_speaker_entry(speaker_id, path=None):
+    sid = (speaker_id or "").strip()
+    if not sid or not _SPEAKER_ID_RE.fullmatch(sid):
+        return None
+    target = path or SPEAKERS_PATH
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for s in data.get("speakers", []) if isinstance(data, dict) else []:
+            if isinstance(s, dict) and s.get("id") == sid:
+                return s
+    except Exception:
+        return None
+    return None
+
+
+def _check_and_store_nonce(nonce, now_ts):
+    with _nonce_lock:
+        cutoff = now_ts - IDENTITY_NONCE_TTL_SECONDS
+        while _nonce_cache:
+            oldest_k, oldest_t = next(iter(_nonce_cache.items()))
+            if oldest_t >= cutoff:
+                break
+            _nonce_cache.popitem(last=False)
+        if nonce in _nonce_cache:
+            return False
+        _nonce_cache[nonce] = now_ts
+        while len(_nonce_cache) > IDENTITY_NONCE_MAX:
+            _nonce_cache.popitem(last=False)
+        return True
+
+
+def _single_header(headers, name):
+    if hasattr(headers, "get_all"):
+        vals = headers.get_all(name)
+        if not vals:
+            return None, False
+        if len(vals) > 1:
+            return None, True
+        return str(vals[0]), False
+    val = headers.get(name)
+    if val is None:
+        return None, False
+    return str(val), False
+
+
+def compute_identity_signature(secret, method, path, ts, nonce, speaker_id, user_id, user_type, user_tag, conf, raw_body):
+    body_sha = hashlib.sha256(raw_body or b"").hexdigest()
+    msg = f"{method.upper()}|{path}|{ts}|{nonce}|{speaker_id}|{user_id}|{user_type}|{user_tag}|{conf}|{body_sha}"
+    return hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def parse_identity_headers(headers, method, path, raw_body, now=None):
+    """Validate optional HMAC-signed X-Quasar-* headers.
+
+    Returns (IdentityContext, error_reason). If no X-Quasar-* headers are present,
+    returns an unforwarded fallback context ('Дом') with error_reason=None.
+    If any X-Quasar-* header is present, HMAC signature, timestamp, nonce, and
+    format are strictly required (fail-closed).
+    """
+    present = any(k.lower().startswith("x-quasar-") for k in headers.keys())
+    if not present:
+        return IdentityContext(forwarded=False, profile="Дом"), None
+    if not IDENTITY_FORWARDING_ENABLED:
+        return IdentityContext(forwarded=False, profile="Дом", kill_switch=True), None
+
+    vals = {}
+    for hname in _QUASAR_HEADER_NAMES:
+        v, dup = _single_header(headers, hname)
+        if dup:
+            return IdentityContext(), "duplicate_identity_header"
+        vals[hname] = v or ""
+
+    # Reject unknown X-Quasar-* headers as potential smuggling/confusion.
+    allowed_lower = {h.lower() for h in _QUASAR_HEADER_NAMES}
+    for k in headers.keys():
+        kl = k.lower()
+        if kl.startswith("x-quasar-") and kl not in allowed_lower:
+            return IdentityContext(), "unknown_identity_header"
+
+    secret = _read_secret_file(IDENTITY_HMAC_KEY_PATH)
+    if not secret:
+        return IdentityContext(), "identity_secret_missing"
+
+    speaker_id = vals["X-Quasar-Speaker-Id"]
+    user_id = vals["X-Quasar-User-Id"]
+    user_type = vals["X-Quasar-User-Type"].lower()
+    user_tag = vals["X-Quasar-User-Tag"].lower()
+    conf = vals["X-Quasar-User-Confidence"].lower()
+    ts_raw = vals["X-Quasar-Identity-Ts"]
+    nonce = vals["X-Quasar-Identity-Nonce"].lower()
+    sig = vals["X-Quasar-Identity-Sig"].lower()
+
+    if not ts_raw or not nonce or not sig:
+        return IdentityContext(), "missing_identity_signature"
+    if not _NONCE_RE.fullmatch(nonce) or not _SIG_RE.fullmatch(sig):
+        return IdentityContext(), "invalid_identity_signature_format"
+    if not re.fullmatch(r"[0-9]{10}", ts_raw):
+        return IdentityContext(), "invalid_identity_timestamp"
+    ts_val = int(ts_raw)
+    now_ts = int(time.time() if now is None else now)
+    if abs(now_ts - ts_val) > IDENTITY_MAX_SKEW_SECONDS:
+        return IdentityContext(), "expired_identity_timestamp"
+
+    if speaker_id and not _SPEAKER_ID_RE.fullmatch(speaker_id):
+        return IdentityContext(), "invalid_speaker_id"
+    if user_id and not _USER_ID_RE.fullmatch(user_id):
+        return IdentityContext(), "invalid_user_id"
+    if user_type and user_type not in ("owner", "guest"):
+        return IdentityContext(), "invalid_user_type"
+    if user_tag and not _USER_TAG_RE.fullmatch(user_tag):
+        return IdentityContext(), "invalid_user_tag"
+    if conf and conf not in ("high", "low"):
+        return IdentityContext(), "invalid_user_confidence"
+
+    expected = compute_identity_signature(
+        secret, method, path, ts_raw, nonce, speaker_id, user_id, user_type, user_tag, conf, raw_body
+    )
+    if not hmac.compare_digest(expected, sig):
+        return IdentityContext(), "invalid_identity_signature"
+    if not _check_and_store_nonce(nonce, now_ts):
+        return IdentityContext(), "replayed_identity_nonce"
+
+    if speaker_id and _load_speaker_entry(speaker_id) is None:
+        return IdentityContext(), "unknown_speaker_id"
+
+    if not user_id or not user_type:
+        return IdentityContext(
+            forwarded=False,
+            profile="Дом",
+            speaker_id=speaker_id,
+            user_tag=user_tag,
+            nonce=nonce,
+            identity_unmapped=bool(user_tag and not user_id),
+        ), None
+
+    mapped = _load_identity_map().get(user_id)
+    if not mapped:
+        return IdentityContext(
+            forwarded=False,
+            profile="Дом",
+            user_id=user_id,
+            user_type=user_type,
+            user_tag=user_tag,
+            confidence=conf,
+            speaker_id=speaker_id,
+            nonce=nonce,
+            identity_unmapped=True,
+        ), None
+
+    return IdentityContext(
+        forwarded=True,
+        profile=mapped,
+        user_id=user_id,
+        user_type=user_type,
+        user_tag=user_tag,
+        confidence=conf,
+        speaker_id=speaker_id,
+        nonce=nonce,
+    ), None
+
+
+def _audit_wave_call(tool_name, req_ctx, ok, started_at, token_scope=""):
+    latency_ms = int((time.monotonic() - started_at) * 1000)
+    entry = {
+        "event": "wave_tool",
+        "tool": tool_name,
+        "speaker_id": req_ctx.speaker_id if req_ctx else "",
+        "user_tag": req_ctx.user_tag if req_ctx else "",
+        "identity_forwarded": bool(req_ctx.forwarded) if req_ctx else False,
+        "token_scope": str(token_scope or ""),
+        "ok": bool(ok),
+        "latency_ms": latency_ms,
+    }
+    print(json.dumps(entry, ensure_ascii=False), flush=True)
 
 _cache = {
     "states_ts": 0.0,
@@ -315,6 +580,10 @@ def _wave_panel_request(method, path, body=None, timeout=10):
     url = f"{WAVE_PANEL_URL}{path}"
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if body is not None else {}
+    internal_tok = _read_secret_file(INTERNAL_API_TOKEN_PATH)
+    if internal_tok:
+        headers["X-Internal-Token"] = internal_tok
+    headers["X-Internal-Source"] = "mcp"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -331,22 +600,64 @@ def _wave_panel_request(method, path, body=None, timeout=10):
         return {"success": False, "error": f"Wave engine unreachable ({type(exc).__name__})"}
 
 
-def tool_wave_status(args):
-    profile = _wave_clean_str(args.get("profile"), 80)
-    qs = f"?profile={urllib.parse.quote(profile)}" if profile else ""
+def _resolve_wave_player_target(args, req_ctx):
+    if req_ctx is not None and req_ctx.speaker_id:
+        sp = _load_speaker_entry(req_ctx.speaker_id)
+        if sp and sp.get("ma_player_id"):
+            return str(sp["ma_player_id"]), str(sp.get("ma_player_name") or "")
+        # Speaker verified but no mapped ma_player_id: do not let LLM target arbitrary speakers.
+        return "", ""
+    return _wave_clean_str(args.get("player_id"), 120), _wave_clean_str(args.get("player_name") or args.get("query"), 120)
+
+
+def _enforce_fixed_profile(args, req_ctx):
+    if req_ctx is None:
+        return _wave_clean_str(args.get("profile"), 80) or "Дом"
+    # Anti-prompt-injection: ignore LLM-supplied profile when handling MCP HTTP requests.
+    return req_ctx.profile if req_ctx.forwarded else "Дом"
+
+
+def _enforce_playlist_profile(args, req_ctx):
+    if req_ctx is None:
+        return _wave_clean_str(args.get("profile"), 80) or "Дом", None
+    caller_profile = req_ctx.profile if req_ctx.forwarded else "Дом"
+    requested = _wave_clean_str(args.get("profile"), 80)
+    if not requested or requested.casefold() == caller_profile.casefold():
+        return caller_profile, None
+    if requested.casefold() in ("дом", "общий", "семья"):
+        return "Дом", None
+    if req_ctx.forwarded and req_ctx.user_type == "owner" and ALLOW_CROSS_PROFILE:
+        return requested, None
+    return "", "permission_denied"
+
+
+def tool_wave_status(args, req_ctx=None):
+    profile = _enforce_fixed_profile(args, req_ctx)
+    player_id, _ = _resolve_wave_player_target(args, req_ctx)
+    params = {}
+    if profile:
+        params["profile"] = profile
+    if player_id:
+        params["player_id"] = player_id
+    qs = ("?" + urllib.parse.urlencode(params)) if params else ""
     res = _wave_panel_request("GET", f"/api/wave/status{qs}")
     if res.get("success") is False:
         return res
-    return {"success": True, "wave": res}
+    return {
+        "success": True,
+        "identity_forwarded": bool(req_ctx and req_ctx.forwarded),
+        "wave": res,
+    }
 
 
-def tool_wave_start(args):
-    profile = _wave_clean_str(args.get("profile"), 80) or "Дом"
-    player_name = _wave_clean_str(args.get("player_name") or args.get("query"), 120)
+def tool_wave_start(args, req_ctx=None):
+    profile = _enforce_fixed_profile(args, req_ctx)
+    player_id, player_name = _resolve_wave_player_target(args, req_ctx)
     seed = _wave_clean_str(args.get("seed"), 160)
     mood = _wave_clean_str(args.get("mood"), 60)
     payload = {
         "profile": profile,
+        "player_id": player_id,
         "player_name": player_name,
         "seed": seed,
         "mood": mood,
@@ -354,23 +665,23 @@ def tool_wave_start(args):
     res = _wave_panel_request("POST", "/api/wave/start", body=payload, timeout=15)
     if res.get("success") is False:
         return res
-    return {**res, "success": bool(res.get("ok"))}
+    return {**res, "success": bool(res.get("ok")), "identity_forwarded": bool(req_ctx and req_ctx.forwarded)}
 
 
-def tool_wave_feedback(args):
-    profile = _wave_clean_str(args.get("profile"), 80) or "Дом"
+def tool_wave_feedback(args, req_ctx=None):
+    profile = _enforce_fixed_profile(args, req_ctx)
     action = _wave_clean_str(args.get("action"), 20).lower()
     if action not in ALLOWED_WAVE_ACTIONS:
         return {"success": False, "error": "action must be one of: like, dislike, skip"}
     track = _wave_clean_str(args.get("track"), 160)
     artist = _wave_clean_str(args.get("artist"), 160)
-    player_id = _wave_clean_str(args.get("player_id"), 120)
-    player_name = _wave_clean_str(args.get("player_name"), 120)
+    player_id, player_name = _resolve_wave_player_target(args, req_ctx)
     payload = {
         "profile": profile,
         "action": action,
         "track": track,
         "artist": artist,
+        "request_id": (req_ctx.nonce if req_ctx and req_ctx.nonce else uuid.uuid4().hex),
     }
     if player_id:
         payload["player_id"] = player_id
@@ -379,7 +690,62 @@ def tool_wave_feedback(args):
     res = _wave_panel_request("POST", "/api/wave/feedback", body=payload, timeout=10)
     if res.get("success") is False:
         return res
-    return {**res, "success": bool(res.get("ok"))}
+    return {**res, "success": bool(res.get("ok")), "identity_forwarded": bool(req_ctx and req_ctx.forwarded)}
+
+
+def tool_wave_playlists(args, req_ctx=None):
+    profile, err = _enforce_playlist_profile(args, req_ctx)
+    if err:
+        return {"success": False, "error": err}
+    include_ma = args.get("include_ma", True)
+    inc = "1" if include_ma is not False else "0"
+    qs = urllib.parse.urlencode({"profile": profile, "include_ma": inc})
+    res = _wave_panel_request("GET", f"/api/wave/playlists?{qs}")
+    if res.get("success") is False:
+        return res
+    return {**res, "success": True, "identity_forwarded": bool(req_ctx and req_ctx.forwarded)}
+
+
+def tool_ma_play(args, req_ctx=None):
+    profile = _enforce_fixed_profile(args, req_ctx)
+    player_id, player_name = _resolve_wave_player_target(args, req_ctx)
+    media_type = _wave_clean_str(args.get("media_type"), 20).lower() or "auto"
+    if media_type not in ("auto", "track", "artist", "album", "playlist", "radio"):
+        return {"success": False, "error": "media_type must be one of: auto, track, artist, album, playlist, radio"}
+    payload = {
+        "profile": profile,
+        "query": _wave_clean_str(args.get("query"), 160),
+        "media_type": media_type,
+        "uri": _wave_clean_str(args.get("uri"), 512),
+        "radio_mode": bool(args.get("radio_mode", False)),
+        "player_id": player_id,
+        "player_name": player_name,
+        "request_id": (req_ctx.nonce if req_ctx and req_ctx.nonce else uuid.uuid4().hex),
+    }
+    res = _wave_panel_request("POST", "/api/wave/play", body=payload, timeout=15)
+    if res.get("success") is False:
+        return res
+    return {**res, "success": bool(res.get("ok")), "identity_forwarded": bool(req_ctx and req_ctx.forwarded)}
+
+
+def tool_wave_play_playlist(args, req_ctx=None):
+    profile, err = _enforce_playlist_profile(args, req_ctx)
+    if err:
+        return {"success": False, "error": err}
+    player_id, player_name = _resolve_wave_player_target(args, req_ctx)
+    payload = {
+        "profile": profile,
+        "playlist_id": _wave_clean_str(str(args.get("playlist_id") or ""), 64) if args.get("playlist_id") is not None else "",
+        "uri": _wave_clean_str(args.get("uri"), 512),
+        "name": _wave_clean_str(args.get("name") or args.get("query"), 128),
+        "player_id": player_id,
+        "player_name": player_name,
+        "request_id": (req_ctx.nonce if req_ctx and req_ctx.nonce else uuid.uuid4().hex),
+    }
+    res = _wave_panel_request("POST", "/api/wave/play_playlist", body=payload, timeout=15)
+    if res.get("success") is False:
+        return res
+    return {**res, "success": bool(res.get("ok")), "identity_forwarded": bool(req_ctx and req_ctx.forwarded)}
 
 
 TOOLS_DEF = [
@@ -388,10 +754,15 @@ TOOLS_DEF = [
     {"name": "ha_get_entity_exposure", "description": "Check Assist exposure for an entity", "inputSchema": {"type": "object", "properties": {"entity_id": {"type": "string"}}, "required": ["entity_id"]}},
     {"name": "ha_get_state", "description": "Read current state of an exposed entity", "inputSchema": {"type": "object", "properties": {"entity_id": {"type": "string"}}, "required": ["entity_id"]}},
     {"name": "ha_call_service", "description": "Call allowlisted light/switch/climate service", "inputSchema": {"type": "object", "properties": {"domain": {"type": "string"}, "service": {"type": "string"}, "entity_id": {"type": "string"}, "data": {"type": "object"}}, "required": ["domain", "service", "entity_id"]}},
-    {"name": "wave_status", "description": "Get local My Wave status, profiles, and Music Assistant state", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}}},
-    {"name": "wave_start", "description": "Start local My Wave recommendations for a family profile (defaults to Дом)", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string", "default": "Дом"}, "player_name": {"type": "string"}, "query": {"type": "string"}, "seed": {"type": "string"}, "mood": {"type": "string"}}}},
-    {"name": "wave_feedback", "description": "Record like/dislike/skip feedback for currently playing Music Assistant track (or specified artist/track)", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}, "action": {"type": "string", "enum": ["like", "dislike", "skip"]}, "track": {"type": "string"}, "artist": {"type": "string"}, "player_id": {"type": "string"}, "player_name": {"type": "string"}}, "required": ["profile", "action"]}},
+    {"name": "wave_status", "description": "Get local My Wave status and Music Assistant state for the speaking user", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}}},
+    {"name": "wave_start", "description": "Start personalized My Wave recommendations on Music Assistant for the speaking user (do not pass or guess profile)", "inputSchema": {"type": "object", "properties": {"seed": {"type": "string"}, "mood": {"type": "string"}, "player_name": {"type": "string"}, "query": {"type": "string"}}}},
+    {"name": "wave_feedback", "description": "Record like/dislike/skip feedback for currently playing Music Assistant track for the speaking user", "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["like", "dislike", "skip"]}, "track": {"type": "string"}, "artist": {"type": "string"}}, "required": ["action"]}},
+    {"name": "wave_playlists", "description": "List playlists for the speaking user (and optionally Music Assistant library playlists)", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}, "include_ma": {"type": "boolean"}}}},
+    {"name": "ma_play", "description": "Play any music (track, artist, album, playlist, radio) on Music Assistant attributed to the speaking user (do not pass or guess profile)", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "media_type": {"type": "string", "enum": ["auto", "track", "artist", "album", "playlist", "radio"]}, "uri": {"type": "string"}, "radio_mode": {"type": "boolean"}}}},
+    {"name": "wave_play_playlist", "description": "Play a playlist by name, playlist_id, or Music Assistant URI on Music Assistant for the speaking user", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "playlist_id": {"type": "string"}, "uri": {"type": "string"}, "profile": {"type": "string"}}}},
 ]
+
+WAVE_TOOLS = {"ma_play", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist"}
 
 HANDLERS = {
     "ha_get_skill_guide": tool_get_skill_guide,
@@ -399,9 +770,12 @@ HANDLERS = {
     "ha_get_entity_exposure": tool_get_entity_exposure,
     "ha_get_state": tool_get_state,
     "ha_call_service": tool_call_service,
+    "ma_play": tool_ma_play,
     "wave_status": tool_wave_status,
     "wave_start": tool_wave_start,
     "wave_feedback": tool_wave_feedback,
+    "wave_playlists": tool_wave_playlists,
+    "wave_play_playlist": tool_wave_play_playlist,
 }
 
 
@@ -433,10 +807,15 @@ class MCPHandler(BaseHTTPRequestHandler):
             return self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}})
         if length < 0 or length > MAX_MCP_BODY_BYTES:
             return self._send_json(413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Payload too large"}})
+        raw_body = self.rfile.read(length) if length else b""
         try:
-            req = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except Exception:
             return self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+
+        req_ctx, id_err = parse_identity_headers(self.headers, "POST", path, raw_body)
+        if id_err is not None:
+            return self._send_json(401, {"jsonrpc": "2.0", "id": req.get("id") if isinstance(req, dict) else None, "error": {"code": -32001, "message": id_err}})
 
         rid = req.get("id")
         method = req.get("method", "")
@@ -469,8 +848,11 @@ class MCPHandler(BaseHTTPRequestHandler):
                     "id": rid,
                     "result": {"isError": True, "content": [{"type": "text", "text": json.dumps({"success": False, "error": f"Unknown tool: {name}"})}]},
                 })
+            started = time.monotonic()
             try:
-                out = fn(args)
+                out = fn(args, req_ctx) if name in WAVE_TOOLS else fn(args)
+                if name in WAVE_TOOLS:
+                    _audit_wave_call(name, req_ctx, bool(out.get("success", True)), started, token_scope=out.get("token_scope", ""))
                 return self._send_json(200, {
                     "jsonrpc": "2.0",
                     "id": rid,
@@ -481,7 +863,9 @@ class MCPHandler(BaseHTTPRequestHandler):
                     },
                 })
             except Exception as e:
-                print(f"[err] {name}: {e}", flush=True)
+                if name in WAVE_TOOLS:
+                    _audit_wave_call(name, req_ctx, False, started)
+                print(f"[err] {name}: {type(e).__name__}", flush=True)
                 return self._send_json(200, {
                     "jsonrpc": "2.0",
                     "id": rid,
@@ -495,7 +879,10 @@ class MCPHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    _ensure_secret_file(IDENTITY_HMAC_KEY_PATH, 32)
+    _ensure_secret_file(INTERNAL_API_TOKEN_PATH, 32)
     print(f"ha-mcp-speakers listening on 0.0.0.0:8765{SECRET_PATH} -> {HA_URL}", flush=True)
+    print(f"Identity forwarding enabled: {IDENTITY_FORWARDING_ENABLED}, allow_cross_profile: {ALLOW_CROSS_PROFILE}", flush=True)
     print(f"Allowed read domains: {sorted(ALLOWED_READ_DOMAINS)}", flush=True)
     print(f"Allowed control services: { {k: sorted(v) for k, v in ALLOWED_SERVICES.items()} }", flush=True)
     ThreadingHTTPServer(("0.0.0.0", 8765), MCPHandler).serve_forever()

@@ -20,6 +20,7 @@ import random
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 import urllib.error
@@ -44,7 +45,7 @@ LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
 LISTENBRAINZ_SIMILAR_ALGO = (
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
-HTTP_USER_AGENT = "ha_mcp_speakers/1.2.5 (https://github.com/xpoh1980/ha_mcp_speakers)"
+HTTP_USER_AGENT = "ha_mcp_speakers/1.3.0 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
 LIVE_PROBE_COALESCE_SECONDS = 2.0
@@ -53,7 +54,47 @@ LIVE_CACHE_TTL_SECONDS = 30.0
 SCHEMA_VERSION = 2
 
 DEFAULT_PROFILES = ("Виталий", "Алёна", "Макс", "Таня", "Дом")
+PROFILE_ALIASES = {
+    "татьяна": "Таня",
+    "танечка": "Таня",
+    "виталик": "Виталий",
+    "максим": "Макс",
+    "алена": "Алёна",
+    "общий": "Дом",
+    "семья": "Дом",
+}
+DEFAULT_IDENTITY_MAP_PATH = "/data/identity_map.json"
+DEFAULT_MA_USER_TOKENS_PATH = "/data/ma_user_tokens.json"
 DEFAULT_MA_FAVORITE_PROFILE = "Дом"
+MA_USER_TOKENS_MAX_BYTES = 64 * 1024
+MA_USER_HTTP_MAX_BYTES = 1024 * 1024
+MA_USER_HTTP_TIMEOUT_SECONDS = 8.0
+ALLOWED_MEDIA_TYPES = ("auto", "track", "artist", "album", "playlist", "radio")
+DEDUP_TTL_SECONDS = 60.0
+DEDUP_MAX_ENTRIES = 256
+_OPAQUE_USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+class _SecretStr:
+    """Wrapper preventing bearer tokens from leaking into repr/str/tracebacks."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __bool__(self) -> bool:
+        return bool(self._value)
+
+    def __repr__(self) -> str:
+        return "***"
+
+    def __str__(self) -> str:
+        return "***"
 DEFAULT_MA_SYNC_INTERVAL_SECONDS = 300
 MIN_MA_SYNC_INTERVAL_SECONDS = 30
 MAX_MA_SYNC_INTERVAL_SECONDS = 3600
@@ -192,8 +233,10 @@ def http_url_to_ws(ma_url: str) -> str:
 
 
 def is_safe_ma_uri(uri: str) -> bool:
-    """Allow only MA provider URIs (block raw http/file/smb/script/relative URLs)."""
+    """Allow only MA provider URIs (block raw http/file/smb/script/relative URLs and traversal)."""
     if not uri or not isinstance(uri, str):
+        return False
+    if "\x00" in uri or "\r" in uri or "\n" in uri:
         return False
     # Strip control/non-printable characters before inspecting scheme.
     cleaned = "".join(ch for ch in uri if ch.isprintable()).strip()
@@ -204,10 +247,18 @@ def is_safe_ma_uri(uri: str) -> bool:
     # Reject any whitespace inside the scheme/prefix before '://'.
     if "://" not in cleaned:
         return False
-    scheme = cleaned.split("://", 1)[0].lower()
+    scheme, rest = cleaned.split("://", 1)
+    scheme = scheme.lower()
     if not re.fullmatch(r"[a-z][a-z0-9_+-]*", scheme):
         return False
-    return scheme not in DISALLOWED_MEDIA_SCHEMES
+    if scheme in DISALLOWED_MEDIA_SCHEMES:
+        return False
+    if any(seg == ".." for seg in re.split(r"[/\\]", rest)):
+        return False
+    unquoted = urllib.parse.unquote(rest)
+    if "\x00" in unquoted or any(seg == ".." for seg in re.split(r"[/\\]", unquoted)):
+        return False
+    return True
 
 
 def _parse_seed(seed: str) -> tuple[str, str]:
@@ -1434,6 +1485,133 @@ class MusicAssistantClient:
 
     def __init__(self, ws_connect: Any = None, timeout: float = MA_WS_TIMEOUT_SECONDS) -> None:
         self._worker = _MAWorker(ws_connect=ws_connect, timeout=timeout)
+        self._http_opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    def call_as_user(
+        self,
+        ma_url: str,
+        user_token: str,
+        command: str,
+        args: Optional[dict[str, Any]] = None,
+        timeout: float = MA_USER_HTTP_TIMEOUT_SECONDS,
+    ) -> Any:
+        """Execute a single MA JSON-RPC command over HTTP POST /api using a per-user LLAT.
+
+        Pins origin via validate_ma_url, refuses redirects, bounds response size to 1 MB,
+        never retries non-idempotent commands, and never leaks the token in exceptions.
+        """
+        ok, normalized, _ = validate_ma_url(ma_url)
+        if not ok:
+            raise MusicAssistantError("invalid_ma_url", "Недопустимый адрес Music Assistant")
+        tok_raw = user_token.reveal() if isinstance(user_token, _SecretStr) else str(user_token or "")
+        tok = tok_raw.strip()
+        if not tok or "\r" in tok or "\n" in tok:
+            raise MusicAssistantError("auth_required", "Некорректный токен пользователя MA")
+        endpoint = f"{normalized.rstrip('/')}/api"
+        payload = json.dumps(
+            {
+                "message_id": uuid.uuid4().hex[:12],
+                "command": command,
+                "args": args or {},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {tok}",
+                "User-Agent": HTTP_USER_AGENT,
+            },
+        )
+        try:
+            with self._http_opener.open(req, timeout=timeout) as resp:
+                ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ct and ct != "application/json":
+                    raise MusicAssistantError("bad_response", "Неожиданный формат ответа Music Assistant")
+                raw = resp.read(MA_USER_HTTP_MAX_BYTES + 1)
+                if len(raw) > MA_USER_HTTP_MAX_BYTES:
+                    raise MusicAssistantError("response_too_large", "Ответ Music Assistant превышает лимит")
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise MusicAssistantError("user_not_permitted", "Токен пользователя MA отклонён или недостаточно прав") from None
+            raise MusicAssistantError("http_error", f"Ошибка Music Assistant (HTTP {exc.code})") from None
+        except MusicAssistantError:
+            raise
+        except Exception:
+            raise MusicAssistantError("offline", "Music Assistant недоступен") from None
+        if isinstance(data, dict) and data.get("error_code"):
+            code = int(data.get("error_code") or 0)
+            if code in (401, 403):
+                raise MusicAssistantError("user_not_permitted", "Недостаточно прав пользователя в Music Assistant")
+            raise MusicAssistantError("ma_error", "Music Assistant отклонил команду")
+        if isinstance(data, dict) and "result" in data:
+            return data["result"]
+        return data
+
+    def search_media(
+        self,
+        ma_url: str,
+        token: str,
+        query: str,
+        media_type: str = "auto",
+        limit: int = 5,
+        as_user: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        q = _clean_text(query, 160)
+        if not q:
+            return None
+        mt = (media_type or "auto").strip().lower()
+        if mt not in ALLOWED_MEDIA_TYPES:
+            raise MusicAssistantError("invalid_media_type", "Недопустимый тип медиа")
+        types = ["track", "artist", "album", "playlist", "radio"] if mt == "auto" else [mt]
+        args = {"search_query": q, "media_types": types, "limit": min(max(int(limit), 1), 10)}
+        res = self.call_as_user(ma_url, token, "music/search", args) if as_user else self.call(ma_url, token, "music/search", args)
+        if not isinstance(res, dict):
+            return None
+        want = normalize_key(q)
+        bucket_order = [
+            ("track", "tracks"),
+            ("playlist", "playlists"),
+            ("artist", "artists"),
+            ("album", "albums"),
+            ("radio", "radio"),
+        ]
+        if mt != "auto":
+            bucket_order = [(k, v) for k, v in bucket_order if k == mt]
+        best = None
+        best_rank = -1
+        for mtype, key in bucket_order:
+            items = res.get(key) or []
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                uri = _clean_text(it.get("uri"), 512)
+                name = _clean_text(it.get("name"), 160)
+                if not name or not is_safe_ma_uri(uri):
+                    continue
+                artists_raw = it.get("artists") or []
+                a_names = [_clean_text(a.get("name") if isinstance(a, dict) else a) for a in artists_raw]
+                artist_name = a_names[0] if a_names and a_names[0] else (name if mtype == "artist" else "")
+                hay = normalize_key(f"{artist_name} {name}")
+                rank = 4 if normalize_key(name) == want else (3 if hay == want else (2 if want in normalize_key(name) else (1 if want in hay else 0)))
+                if rank > best_rank:
+                    best_rank = rank
+                    best = {
+                        "media_type": mtype,
+                        "uri": uri,
+                        "name": name,
+                        "artist": artist_name,
+                        "track": name if mtype == "track" else "",
+                        "provider": _clean_text(it.get("provider") or "", 60),
+                    }
+        return best
 
     def call(self, ma_url: str, token: str, command: str, args: Optional[dict[str, Any]] = None) -> Any:
         return self._worker.run(self._worker.send_command(ma_url, token, command, args))
@@ -1516,6 +1694,81 @@ class MusicAssistantClient:
             {"queue_id": queue_id, "media": [uri], "option": "play"},
         )
 
+    def play_media_items(self, ma_url: str, token: str, queue_id: str, uris: list[str]) -> Any:
+        safe_uris = [u for u in uris if is_safe_ma_uri(u)]
+        if not safe_uris:
+            raise MusicAssistantError("invalid_uri", "Нет допустимых URI медиа")
+        return self.call(
+            ma_url,
+            token,
+            "player_queues/play_media",
+            {"queue_id": queue_id, "media": safe_uris[:100], "option": "play"},
+        )
+
+    def get_playlists(self, ma_url: str, token: str, limit: int = 100) -> list[dict[str, Any]]:
+        result = self.call(
+            ma_url,
+            token,
+            "music/playlists/library_items",
+            {"limit": min(max(int(limit), 1), 200), "offset": 0, "order_by": "sort_name"},
+        )
+        items = result.get("items") if isinstance(result, dict) else result
+        if not isinstance(items, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            uri = _clean_text(it.get("uri"), 512)
+            name = _clean_text(it.get("name"), 120)
+            if not name or not is_safe_ma_uri(uri):
+                continue
+            out.append({
+                "id": f"ma:{it.get('item_id') or ''}",
+                "origin": "ma",
+                "name": name,
+                "uri": uri,
+                "provider": _clean_text(it.get("provider") or "", 60),
+                "owner": _clean_text(it.get("owner") or "", 80),
+            })
+        return out
+
+    def search_playlist(self, ma_url: str, token: str, query: str, limit: int = 10) -> Optional[dict[str, Any]]:
+        q = _clean_text(query, 128)
+        if not q:
+            return None
+        res = self.call(
+            ma_url,
+            token,
+            "music/search",
+            {"search_query": q, "media_types": ["playlist"], "limit": min(max(int(limit), 1), 20)},
+        )
+        playlists = res.get("playlists") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+        if not isinstance(playlists, list) or not playlists:
+            return None
+        want = normalize_key(q)
+        best = None
+        best_rank = -1
+        for pl in playlists:
+            if not isinstance(pl, dict):
+                continue
+            uri = _clean_text(pl.get("uri"), 512)
+            name = _clean_text(pl.get("name"), 120)
+            if not name or not is_safe_ma_uri(uri):
+                continue
+            norm = normalize_key(name)
+            rank = 2 if norm == want else (1 if want in norm else 0)
+            if rank > best_rank:
+                best_rank = rank
+                best = {
+                    "id": f"ma:{pl.get('item_id') or ''}",
+                    "origin": "ma",
+                    "name": name,
+                    "uri": uri,
+                    "provider": _clean_text(pl.get("provider") or "", 60),
+                }
+        return best
+
     def next_track(self, ma_url: str, token: str, queue_id: str) -> Any:
         return self.call(ma_url, token, "player_queues/next", {"queue_id": queue_id})
 
@@ -1578,9 +1831,15 @@ class WaveEngine:
         listenbrainz_client: Optional[ListenBrainzClient] = None,
         auto_start_sync: bool = False,
         sync_debounce_seconds: float = MA_SYNC_DEBOUNCE_SECONDS,
+        identity_map_path: Optional[str] = None,
+        ma_user_tokens_path: Optional[str] = None,
     ) -> None:
         self.db_path = db_path or os.environ.get("WAVE_DB_PATH") or DEFAULT_DB_PATH
         self.options_path = options_path or os.environ.get("HA_OPTIONS_PATH") or DEFAULT_OPTIONS_PATH
+        self.identity_map_path = identity_map_path or os.environ.get("IDENTITY_MAP_PATH") or DEFAULT_IDENTITY_MAP_PATH
+        self.ma_user_tokens_path = ma_user_tokens_path or os.environ.get("MA_USER_TOKENS_PATH") or DEFAULT_MA_USER_TOKENS_PATH
+        self._dedup_lock = threading.Lock()
+        self._dedup_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         self.lastfm = lastfm_client or LastFmClient()
         self.deezer = deezer_client or DeezerClient()
         self.listenbrainz = listenbrainz_client or ListenBrainzClient()
@@ -1599,7 +1858,7 @@ class WaveEngine:
         self._reverse_enabled = False
         self._reverse_stop = threading.Event()
         self._reverse_cond = threading.Condition()
-        self._reverse_pending: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+        self._reverse_pending: OrderedDict[str, tuple[str, str, str, str]] = OrderedDict()
         self._reverse_thread: Optional[threading.Thread] = None
         self._live_lock = threading.Lock()
         self._probe_lock = threading.Lock()
@@ -2101,8 +2360,159 @@ class WaveEngine:
         return res
 
     # ------------------------------------------------------------------
-    # Profiles
+    # Profiles & identity mapping
     # ------------------------------------------------------------------
+    def _load_identity_map(self) -> dict[str, str]:
+        try:
+            with open(self.identity_map_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return {}
+            out: dict[str, str] = {}
+            for k, v in raw.items():
+                if isinstance(k, str) and _OPAQUE_USER_ID_RE.fullmatch(k.strip()) and isinstance(v, str) and v.strip():
+                    out[k.strip()] = _clean_text(v, 80)
+            return out
+        except Exception:
+            return {}
+
+    def resolve_identity_profile(self, user_id: str) -> Optional[str]:
+        """Resolve an opaque mcp_user_id from identity_map.json to a canonical wave.db profile name."""
+        uid = (user_id or "").strip()
+        if not _OPAQUE_USER_ID_RE.fullmatch(uid):
+            return None
+        mapped = self._load_identity_map().get(uid)
+        if not mapped:
+            return None
+        try:
+            prof = self._run_read(lambda c: dict(self._resolve_profile(c, mapped)))
+            return str(prof["name"])
+        except ValueError:
+            return None
+
+    def _load_ma_user_tokens_file(self) -> tuple[str, Optional[str], dict[str, _SecretStr]]:
+        """Safely read optional per-user MA LLAT tokens with mandatory origin pinning.
+
+        Returns (status, origin, tokens_by_norm_profile) where status is one of:
+        'missing', 'ok', 'config_error'. Never logs or returns raw tokens.
+        """
+        path = self.ma_user_tokens_path
+        if not path or not os.path.lexists(path):
+            return "missing", None, {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MA_USER_TOKENS_MAX_BYTES:
+                    return "config_error", None, {}
+                if os.name == "posix":
+                    if (st.st_mode & 0o077) != 0:
+                        return "config_error", None, {}
+                    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                        return "config_error", None, {}
+                raw_bytes = os.read(fd, MA_USER_TOKENS_MAX_BYTES + 1)
+                if len(raw_bytes) > MA_USER_TOKENS_MAX_BYTES:
+                    return "config_error", None, {}
+            finally:
+                os.close(fd)
+            doc = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+            return "config_error", None, {}
+        if not isinstance(doc, dict):
+            return "config_error", None, {}
+        raw_origin = doc.get("origin")
+        raw_tokens = doc.get("tokens")
+        if not isinstance(raw_origin, str) or not isinstance(raw_tokens, dict):
+            return "config_error", None, {}
+        ok_o, _, norm_origin = validate_ma_url(raw_origin.strip())
+        if not ok_o:
+            return "config_error", None, {}
+        parsed: dict[str, _SecretStr] = {}
+        for k, v in raw_tokens.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            tok = v.strip()
+            name = _clean_text(k, 80).casefold()
+            if not name or not tok or "\r" in tok or "\n" in tok:
+                continue
+            parsed[name] = _SecretStr(tok)
+            alias = PROFILE_ALIASES.get(name)
+            if alias and alias.casefold() not in parsed:
+                parsed[alias.casefold()] = _SecretStr(tok)
+        return "ok", norm_origin, parsed
+
+    def _resolve_user_ma_token(self, cfg: dict[str, Any], profile_name: str) -> tuple[Optional[_SecretStr], str]:
+        """Resolve MA bearer token for profile_name with strict origin pinning.
+
+        Returns (secret_or_none, token_scope) where token_scope is one of:
+        'user', 'home_token', 'shared_fallback', 'origin_mismatch', 'config_error'.
+        """
+        status, file_origin, tokens = self._load_ma_user_tokens_file()
+        ok_u, _, cur_origin = validate_ma_url(cfg["ma_url"])
+        if not ok_u:
+            return None, "config_error"
+        if status == "config_error":
+            return None, "config_error"
+        if status == "ok":
+            if file_origin != cur_origin:
+                return None, "origin_mismatch"
+            key = _clean_text(profile_name, 80).casefold()
+            alias_key = PROFILE_ALIASES.get(key, "").casefold()
+            eff_key = key if key in tokens else (alias_key if alias_key in tokens else "")
+            if eff_key:
+                return tokens[eff_key], ("home_token" if eff_key == "дом" else "user")
+        shared = self._effective_ma_token(cfg)
+        if cfg.get("ma_token") and not shared:
+            return None, "origin_mismatch"
+        return (_SecretStr(shared) if shared else None), "shared_fallback"
+
+    def get_ma_user_tokens_summary(self) -> dict[str, Any]:
+        """Safe non-PII status summary of per-user MA tokens (no values, masks, or names)."""
+        cfg = self._get_raw_settings()
+        status, file_origin, tokens = self._load_ma_user_tokens_file()
+        ok_u, _, cur_origin = validate_ma_url(cfg["ma_url"])
+        unique_secrets = {t.reveal() for t in tokens.values()}
+        return {
+            "configured": status == "ok" and bool(unique_secrets),
+            "status": status,
+            "origin_matches": bool(status == "ok" and ok_u and file_origin == cur_origin),
+            "token_count": len(unique_secrets),
+            "home_token_present": "дом" in tokens if status == "ok" else False,
+            "tls_transport": cur_origin.startswith("https://") if ok_u else False,
+        }
+
+    def _dedup_get(self, scope: str, request_id: str, profile: str = "") -> Optional[dict[str, Any]]:
+        rid = (request_id or "").strip()
+        if not rid or not _REQUEST_ID_RE.fullmatch(rid):
+            return None
+        prof_k = normalize_key(str(profile or ""))
+        key = f"{scope}:{prof_k}:{rid}"
+        now = time.monotonic()
+        with self._dedup_lock:
+            entry = self._dedup_cache.get(key)
+            if entry is None:
+                return None
+            ts, payload = entry
+            if now - ts > DEDUP_TTL_SECONDS:
+                self._dedup_cache.pop(key, None)
+                return None
+            self._dedup_cache.move_to_end(key)
+            return dict(payload)
+
+    def _dedup_set(self, scope: str, request_id: str, payload: dict[str, Any], profile: str = "") -> None:
+        rid = (request_id or "").strip()
+        if not rid or not _REQUEST_ID_RE.fullmatch(rid):
+            return
+        prof_k = normalize_key(str(profile or ""))
+        key = f"{scope}:{prof_k}:{rid}"
+        now = time.monotonic()
+        with self._dedup_lock:
+            self._dedup_cache[key] = (now, dict(payload))
+            self._dedup_cache.move_to_end(key)
+            while len(self._dedup_cache) > DEDUP_MAX_ENTRIES:
+                self._dedup_cache.popitem(last=False)
+
     def _resolve_profile(self, conn: sqlite3.Connection, profile: Any) -> sqlite3.Row:
         if profile is None or str(profile).strip() == "":
             row = conn.execute("SELECT id, name, created_at FROM profiles WHERE name = ?", ("Дом",)).fetchone()
@@ -2117,15 +2527,26 @@ class WaveEngine:
             if row:
                 return row
         name = _clean_text(profile, 80)
+        if _OPAQUE_USER_ID_RE.fullmatch(name):
+            mapped = self._load_identity_map().get(name)
+            if mapped:
+                name = mapped
         row = conn.execute("SELECT id, name, created_at FROM profiles WHERE lower(name) = lower(?)", (name,)).fetchone()
         if row:
             return row
         # Fallback case-insensitive match via Python (handles Cyrillic casing reliably).
         name_cf = name.casefold()
-        for r in conn.execute("SELECT id, name, created_at FROM profiles").fetchall():
+        rows = conn.execute("SELECT id, name, created_at FROM profiles").fetchall()
+        for r in rows:
             if r["name"].casefold() == name_cf:
                 return r
-        raise ValueError(f"Профиль «{name}» не найден")
+        alias_target = PROFILE_ALIASES.get(name_cf)
+        if alias_target:
+            for r in rows:
+                if r["name"].casefold() == alias_target.casefold():
+                    print("[wave warn] profile resolved via migration alias", flush=True)
+                    return r
+        raise ValueError("Профиль не найден")
 
     def list_profiles(self) -> list[dict[str, Any]]:
         def _read(c: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -2503,7 +2924,12 @@ class WaveEngine:
         player_name: str = "",
         expected_uri: str = "",
         allow_session_fallback: Optional[bool] = None,
+        request_id: str = "",
     ) -> dict[str, Any]:
+        cached_fb = self._dedup_get("feedback", request_id, profile=str(profile or ""))
+        if cached_fb is not None:
+            cached_fb["deduplicated"] = True
+            return cached_fb
         act = normalize_key(action)
         if act not in ALLOWED_FEEDBACK_ACTIONS:
             raise ValueError(f"Недопустимое действие: {action}")
@@ -2646,10 +3072,11 @@ class WaveEngine:
 
         res = self._run_write(_write)
         if act == "like" and sync_to_ma:
-            if self._enqueue_reverse_favorite(res["artist"], res["track"], uri_hint=resolved_uri):
+            if self._enqueue_reverse_favorite(res["artist"], res["track"], uri_hint=resolved_uri, profile=res["profile"]):
                 res["ma_favorite_sync"] = "queued"
             else:
                 res["ma_favorite_sync"] = "skipped"
+        self._dedup_set("feedback", request_id, res, profile=str(profile or ""))
         return res
 
     # ------------------------------------------------------------------
@@ -2754,21 +3181,21 @@ class WaveEngine:
         if rev_th is not None and rev_th is not threading.current_thread():
             rev_th.join(timeout=4.0)
 
-    def _enqueue_reverse_favorite(self, artist: str, track: str, uri_hint: str = "") -> bool:
+    def _enqueue_reverse_favorite(self, artist: str, track: str, uri_hint: str = "", profile: str = "") -> bool:
         with self._sync_state_lock:
             enabled = self._reverse_enabled
         if not enabled or self._reverse_stop.is_set():
             return False
         safe_hint = uri_hint if is_safe_ma_uri(uri_hint) else ""
-        t_key = make_track_key(artist, track)
+        t_key = f"{normalize_key(profile)}:{make_track_key(artist, track)}"
         with self._reverse_cond:
             if t_key in self._reverse_pending:
                 self._reverse_pending.move_to_end(t_key)
-                self._reverse_pending[t_key] = (artist, track, safe_hint)
+                self._reverse_pending[t_key] = (artist, track, safe_hint, profile)
             else:
                 if len(self._reverse_pending) >= MA_REVERSE_QUEUE_MAX:
                     return False
-                self._reverse_pending[t_key] = (artist, track, safe_hint)
+                self._reverse_pending[t_key] = (artist, track, safe_hint, profile)
             self._reverse_cond.notify()
         return True
 
@@ -2801,14 +3228,18 @@ class WaveEngine:
 
         return self._run_read(_read)
 
-    def _push_favorite_to_ma(self, artist: str, track: str, uri_hint: str = "") -> bool:
-        """Best-effort push of a local like to MA favorites using server-side URI resolution only."""
+    def _push_favorite_to_ma(self, artist: str, track: str, uri_hint: str = "", profile: str = "") -> bool:
+        """Best-effort push of a local like to MA favorites using the speaking user's token when configured."""
         cfg = self._get_raw_settings()
-        eff_token = self._effective_ma_token(cfg)
+        target_name = profile or cfg["ma_favorite_profile"]
+        user_tok, token_scope = self._resolve_user_ma_token(cfg, target_name)
+        if token_scope in ("origin_mismatch", "config_error"):
+            return False
+        use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
+        eff_token = user_tok.reveal() if user_tok is not None else ""
         if cfg["ma_token"] and not eff_token:
             return False
         t_key = make_track_key(artist, track)
-        target_name = cfg["ma_favorite_profile"]
 
         def _already_active(c: sqlite3.Connection) -> bool:
             try:
@@ -2828,7 +3259,10 @@ class WaveEngine:
             uri = self._lookup_local_safe_uri(artist, track)
         if not uri:
             try:
-                found = self.ma.search_track(cfg["ma_url"], eff_token, artist, track)
+                if use_http:
+                    found = self.ma.search_media(cfg["ma_url"], eff_token, f"{artist} {track}", media_type="track", as_user=True)
+                else:
+                    found = self.ma.search_track(cfg["ma_url"], eff_token, artist, track)
                 if found and is_safe_ma_uri(found.get("uri") or ""):
                     uri = found["uri"]
             except Exception as exc:
@@ -2837,7 +3271,10 @@ class WaveEngine:
         if not uri or not is_safe_ma_uri(uri):
             return False
         try:
-            self.ma.add_favorite(cfg["ma_url"], eff_token, uri)
+            if use_http:
+                self.ma.call_as_user(cfg["ma_url"], user_tok, "music/favorites/add_item", {"item": uri})
+            else:
+                self.ma.add_favorite(cfg["ma_url"], eff_token, uri)
             return True
         except Exception as exc:
             print(f"[wave fav push warn] add_favorite failed: {_sanitize_error(exc, (eff_token,))}", flush=True)
@@ -2850,8 +3287,8 @@ class WaveEngine:
                     self._reverse_cond.wait(timeout=1.0)
                 if self._reverse_stop.is_set():
                     return
-                _, (artist, track, uri_hint) = self._reverse_pending.popitem(last=False)
-            self._push_favorite_to_ma(artist, track, uri_hint=uri_hint)
+                _, (artist, track, uri_hint, profile) = self._reverse_pending.popitem(last=False)
+            self._push_favorite_to_ma(artist, track, uri_hint=uri_hint, profile=profile)
 
     def _sync_worker_loop(self) -> None:
         # Initial sync at startup establishes persistent WS listener and catches missed likes.
@@ -3350,6 +3787,415 @@ class WaveEngine:
 
         return self._run_write(_write)
 
+    def list_all_playlists(self, profile: Any = None, include_ma: bool = True) -> dict[str, Any]:
+        """Return profile-scoped local playlists plus optional Music Assistant library playlists."""
+        prof = self._run_read(lambda c: dict(self._resolve_profile(c, profile)))
+        local_rows = self.list_playlists(profile=prof["id"])
+        combined: list[dict[str, Any]] = [
+            {
+                "id": f"local:{r['id']}",
+                "local_id": r["id"],
+                "origin": "local",
+                "profile_id": r["profile_id"],
+                "profile_name": r["profile_name"],
+                "name": r["name"],
+                "description": r["description"],
+                "item_count": r["item_count"],
+                "uri": "",
+            }
+            for r in local_rows
+        ]
+        ma_unavailable = False
+        if include_ma and hasattr(self.ma, "get_playlists"):
+            cfg = self._get_raw_settings()
+            eff_token = self._effective_ma_token(cfg)
+            if cfg["ma_token"] and not eff_token:
+                ma_unavailable = True
+            else:
+                try:
+                    ma_pls = self.ma.get_playlists(cfg["ma_url"], eff_token, limit=100)
+                    for pl in ma_pls:
+                        combined.append(pl)
+                except Exception:
+                    ma_unavailable = True
+        return {
+            "profile": prof["name"],
+            "playlists": combined,
+            "ma_unavailable": ma_unavailable,
+        }
+
+    def play_playlist(
+        self,
+        profile: Any,
+        playlist_id: Any = None,
+        uri: str = "",
+        name: str = "",
+        player_id: str = "",
+        player_name: str = "",
+        request_id: str = "",
+        allow_home_playlist: bool = True,
+    ) -> dict[str, Any]:
+        """Play a local profile playlist or a Music Assistant playlist on the target player."""
+        cached = self._dedup_get("play_playlist", request_id, profile=str(profile or ""))
+        if cached is not None:
+            cached["deduplicated"] = True
+            return cached
+
+        def _get_ctx(c: sqlite3.Connection) -> tuple[dict[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
+            prof_row = dict(self._resolve_profile(c, profile))
+            home_row = c.execute("SELECT id, name FROM profiles WHERE name = ?", ("Дом",)).fetchone()
+            sess_row = c.execute(
+                "SELECT player_id, player_name FROM wave_sessions WHERE profile_id = ?",
+                (prof_row["id"],),
+            ).fetchone()
+            return prof_row, (dict(home_row) if home_row else None), (dict(sess_row) if sess_row else {})
+
+        prof, home_prof, prev_sess = self._run_read(_get_ctx)
+        cfg = self._get_raw_settings()
+        shared_token = self._effective_ma_token(cfg)
+        user_tok, token_scope = self._resolve_user_ma_token(cfg, prof["name"])
+        if token_scope in ("origin_mismatch", "config_error"):
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "token_scope": token_scope,
+                "status": token_scope,
+                "error": "Токены пользователей MA не совпадают с адресом или файл повреждён",
+            }
+        use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
+        token = user_tok.reveal() if user_tok is not None else shared_token
+
+        eff_player_id = _clean_text(player_id, 120) or prev_sess.get("player_id", "")
+        eff_player_name = _clean_text(player_name, 120) or prev_sess.get("player_name", "")
+        if eff_player_id and not _is_valid_player_id(eff_player_id):
+            raise ValueError("Некорректный player_id")
+
+        uri_c = _clean_text(uri, 512)
+        name_c = _clean_text(name, 128)
+        raw_pid = str(playlist_id).strip() if playlist_id is not None else ""
+        if raw_pid.startswith("local:"):
+            raw_pid = raw_pid.split(":", 1)[1]
+
+        chosen_pl: Optional[dict[str, Any]] = None
+        uris_to_play: list[str] = []
+        first_artist = ""
+        first_track = ""
+
+        # 1) Explicit local playlist_id
+        if raw_pid:
+            if not raw_pid.isdigit():
+                raise ValueError("Некорректный playlist_id")
+            pl = self.get_playlist_items(int(raw_pid))
+            if pl is None:
+                raise LookupError("Плейлист не найден")
+            allowed_pids = {prof["id"]}
+            if allow_home_playlist and home_prof:
+                allowed_pids.add(home_prof["id"])
+            if pl["profile_id"] not in allowed_pids:
+                raise PermissionError("permission_denied")
+            chosen_pl = {"id": f"local:{pl['id']}", "origin": "local", "name": pl["name"], "uri": ""}
+            items = pl.get("items") or []
+            if not items:
+                return {"ok": False, "profile": prof["name"], "status": "empty_playlist", "error": "Плейлист пуст"}
+            for it in items[:20]:
+                it_uri = _clean_text(it.get("uri") or "", 512)
+                if it_uri and is_safe_ma_uri(it_uri):
+                    uris_to_play.append(it_uri)
+                elif use_http:
+                    try:
+                        found = self.ma.search_media(cfg["ma_url"], token, f"{it.get('artist', '')} {it.get('track', '')}", media_type="track", as_user=True)
+                        if found and is_safe_ma_uri(found.get("uri", "")):
+                            uris_to_play.append(found["uri"])
+                    except MusicAssistantError:
+                        pass
+                elif hasattr(self.ma, "search_track"):
+                    try:
+                        found = self.ma.search_track(cfg["ma_url"], token, it.get("artist", ""), it.get("track", ""))
+                        if found and is_safe_ma_uri(found.get("uri", "")):
+                            uris_to_play.append(found["uri"])
+                    except MusicAssistantError:
+                        pass
+            first_artist = _clean_text(items[0].get("artist") or "")
+            first_track = _clean_text(items[0].get("track") or "")
+
+        # 2) Explicit MA URI
+        elif uri_c:
+            if not is_safe_ma_uri(uri_c):
+                raise ValueError("Недопустимый URI плейлиста")
+            chosen_pl = {"id": "ma:", "origin": "ma", "name": name_c or "Плейлист", "uri": uri_c}
+            uris_to_play = [uri_c]
+            first_track = name_c or "Плейлист"
+
+        # 3) Search by name: local profile -> local Дом -> MA search_playlist
+        elif name_c:
+            want = normalize_key(name_c)
+            candidates = list(self.list_playlists(profile=prof["id"]))
+            if allow_home_playlist and home_prof and home_prof["id"] != prof["id"]:
+                candidates.extend(self.list_playlists(profile=home_prof["id"]))
+            hit_local = next((c for c in candidates if normalize_key(c["name"]) == want), None)
+            if hit_local is None:
+                hit_local = next((c for c in candidates if want in normalize_key(c["name"])), None)
+            if hit_local is not None:
+                return self.play_playlist(
+                    profile=prof["name"],
+                    playlist_id=hit_local["id"],
+                    player_id=eff_player_id,
+                    player_name=eff_player_name,
+                    request_id=request_id,
+                    allow_home_playlist=allow_home_playlist,
+                )
+            if use_http:
+                try:
+                    found_pl = self.ma.search_media(cfg["ma_url"], token, name_c, media_type="playlist", as_user=True)
+                except MusicAssistantError as exc:
+                    return {"ok": False, "profile": prof["name"], "token_scope": token_scope, "status": exc.status, "error": exc.message}
+                if found_pl and is_safe_ma_uri(found_pl.get("uri", "")):
+                    chosen_pl = {"id": "ma:", "origin": "ma", "name": found_pl["name"], "uri": found_pl["uri"], "provider": found_pl.get("provider", "")}
+                    uris_to_play = [found_pl["uri"]]
+                    first_track = found_pl["name"]
+            elif hasattr(self.ma, "search_playlist"):
+                try:
+                    found_pl = self.ma.search_playlist(cfg["ma_url"], token, name_c)
+                except MusicAssistantError as exc:
+                    return {"ok": False, "profile": prof["name"], "status": exc.status, "error": exc.message}
+                if found_pl and is_safe_ma_uri(found_pl.get("uri", "")):
+                    chosen_pl = found_pl
+                    uris_to_play = [found_pl["uri"]]
+                    first_track = found_pl["name"]
+            if chosen_pl is None:
+                return {"ok": False, "profile": prof["name"], "status": "playlist_not_found", "error": f"Плейлист «{name_c}» не найден"}
+        else:
+            raise ValueError("Укажите playlist_id, uri или name плейлиста")
+
+        if not uris_to_play:
+            return {"ok": False, "profile": prof["name"], "status": "not_found_in_ma", "error": "Треки плейлиста не найдены в Music Assistant"}
+
+        player, p_err = self._resolve_ma_player(cfg["ma_url"], shared_token or token, eff_player_id, eff_player_name)
+        if not player:
+            return {"ok": False, "profile": prof["name"], "token_scope": token_scope, "playlist": chosen_pl, **p_err}
+
+        eff_player_id = player["player_id"]
+        eff_player_name = player["name"]
+        try:
+            if use_http:
+                media_arg = uris_to_play[:100] if len(uris_to_play) > 1 else uris_to_play[0]
+                self.ma.call_as_user(cfg["ma_url"], user_tok, "player_queues/play_media", {"queue_id": eff_player_id, "media": media_arg, "option": "play"})
+            elif len(uris_to_play) > 1 and hasattr(self.ma, "play_media_items"):
+                self.ma.play_media_items(cfg["ma_url"], token, eff_player_id, uris_to_play)
+            else:
+                self.ma.play_media(cfg["ma_url"], token, eff_player_id, uris_to_play[0])
+        except MusicAssistantError as exc:
+            return {"ok": False, "profile": prof["name"], "token_scope": token_scope, "playlist": chosen_pl, "status": exc.status, "error": exc.message}
+
+        now = _utc_now()
+        session_uri = uris_to_play[0]
+
+        def _save_sess(c: sqlite3.Connection) -> None:
+            c.execute(
+                """
+                INSERT INTO wave_sessions
+                    (profile_id, player_id, player_name, seed, mood, current_artist, current_track, current_uri, source, updated_at)
+                VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    player_id=excluded.player_id,
+                    player_name=excluded.player_name,
+                    current_artist=excluded.current_artist,
+                    current_track=excluded.current_track,
+                    current_uri=excluded.current_uri,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    prof["id"],
+                    eff_player_id,
+                    eff_player_name,
+                    first_artist,
+                    first_track,
+                    session_uri,
+                    f"playlist_{chosen_pl['origin']}",
+                    now,
+                ),
+            )
+
+        self._run_write(_save_sess)
+        result = {
+            "ok": True,
+            "profile": prof["name"],
+            "token_scope": token_scope,
+            "playlist": chosen_pl,
+            "tracks_queued": len(uris_to_play),
+            "playback": {
+                "ok": True,
+                "status": "playing",
+                "player_id": eff_player_id,
+                "player_name": eff_player_name,
+                "uri": session_uri,
+            },
+        }
+        self._dedup_set("play_playlist", request_id, result, profile=str(profile or ""))
+        return result
+
+    def play_media_for_profile(
+        self,
+        profile: Any,
+        query: str = "",
+        media_type: str = "auto",
+        uri: str = "",
+        radio_mode: bool = False,
+        player_id: str = "",
+        player_name: str = "",
+        request_id: str = "",
+    ) -> dict[str, Any]:
+        """Play ANY media (track, artist, album, playlist, radio) attributed to profile.
+
+        Uses the speaking user's MA token when configured (so MA 2.11+ tracks play history
+        under that user) and never silently falls back to the shared token on user-token errors.
+        Always logs local play history / artist_weights strictly under prof['id'] (or Дом).
+        """
+        cached = self._dedup_get("play_media", request_id, profile=str(profile or ""))
+        if cached is not None:
+            cached["deduplicated"] = True
+            return cached
+
+        mt = (media_type or "auto").strip().lower()
+        if mt not in ALLOWED_MEDIA_TYPES:
+            raise ValueError("Недопустимый media_type")
+        q = _clean_text(query, 160)
+        uri_c = _clean_text(uri, 512)
+        if not q and not uri_c:
+            raise ValueError("Укажите query или uri для воспроизведения")
+        if uri_c and not is_safe_ma_uri(uri_c):
+            raise ValueError("Недопустимый URI медиа")
+
+        def _get_ctx(c: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+            prof_row = dict(self._resolve_profile(c, profile))
+            sess_row = c.execute(
+                "SELECT player_id, player_name FROM wave_sessions WHERE profile_id = ?",
+                (prof_row["id"],),
+            ).fetchone()
+            return prof_row, (dict(sess_row) if sess_row else {})
+
+        prof, prev_sess = self._run_read(_get_ctx)
+        cfg = self._get_raw_settings()
+        shared_token = self._effective_ma_token(cfg)
+        user_tok, token_scope = self._resolve_user_ma_token(cfg, prof["name"])
+        if token_scope in ("origin_mismatch", "config_error"):
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "token_scope": token_scope,
+                "status": token_scope,
+                "error": "Токены пользователей MA не совпадают с адресом или файл повреждён",
+            }
+        use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
+        eff_token = user_tok.reveal() if user_tok is not None else shared_token
+
+        eff_player_id = _clean_text(player_id, 120) or prev_sess.get("player_id", "")
+        eff_player_name = _clean_text(player_name, 120) or prev_sess.get("player_name", "")
+        if eff_player_id and not _is_valid_player_id(eff_player_id):
+            raise ValueError("Некорректный player_id")
+
+        item: dict[str, Any]
+        if uri_c:
+            item = {"media_type": mt if mt != "auto" else "track", "uri": uri_c, "name": q or uri_c, "artist": "", "track": q if mt in ("auto", "track") else ""}
+        else:
+            try:
+                found = self.ma.search_media(cfg["ma_url"], eff_token, q, media_type=mt, as_user=use_http)
+            except MusicAssistantError as exc:
+                return {"ok": False, "profile": prof["name"], "token_scope": token_scope, "status": exc.status, "error": exc.message}
+            if not found or not is_safe_ma_uri(found.get("uri") or ""):
+                return {"ok": False, "profile": prof["name"], "token_scope": token_scope, "status": "not_found_in_ma", "error": "Медиа не найдено в Music Assistant"}
+            item = found
+
+        player, p_err = self._resolve_ma_player(cfg["ma_url"], shared_token or eff_token, eff_player_id, eff_player_name)
+        if not player:
+            return {"ok": False, "profile": prof["name"], "token_scope": token_scope, "item": item, **p_err}
+
+        eff_player_id = player["player_id"]
+        eff_player_name = player["name"]
+        try:
+            if use_http:
+                args_pm: dict[str, Any] = {"queue_id": eff_player_id, "media": [item["uri"]], "option": "play"}
+                if radio_mode:
+                    args_pm["radio_mode"] = True
+                self.ma.call_as_user(cfg["ma_url"], user_tok, "player_queues/play_media", args_pm)
+            else:
+                self.ma.play_media(cfg["ma_url"], eff_token, eff_player_id, item["uri"])
+        except MusicAssistantError as exc:
+            return {"ok": False, "profile": prof["name"], "token_scope": token_scope, "item": item, "status": exc.status, "error": exc.message}
+
+        now = _utc_now()
+        artist_save = _clean_text(item.get("artist") or "")
+        track_save = _clean_text(item.get("track") or item.get("name") or "")
+
+        def _record_play(c: sqlite3.Connection) -> None:
+            c.execute(
+                """
+                INSERT INTO wave_sessions
+                    (profile_id, player_id, player_name, seed, mood, current_artist, current_track, current_uri, source, updated_at)
+                VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    player_id=excluded.player_id,
+                    player_name=excluded.player_name,
+                    current_artist=excluded.current_artist,
+                    current_track=excluded.current_track,
+                    current_uri=excluded.current_uri,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    prof["id"],
+                    eff_player_id,
+                    eff_player_name,
+                    artist_save,
+                    track_save,
+                    item["uri"],
+                    f"ma_play_{item['media_type']}",
+                    now,
+                ),
+            )
+            if artist_save or track_save:
+                fb_artist = artist_save or track_save
+                t_key = make_track_key(fb_artist, track_save or fb_artist)
+                c.execute(
+                    "INSERT INTO feedback (profile_id, artist, track, track_key, action, mood, created_at) "
+                    "VALUES (?, ?, ?, ?, 'play', '', ?)",
+                    (prof["id"], fb_artist, track_save or fb_artist, t_key, now),
+                )
+                if artist_save:
+                    a_key = normalize_key(artist_save)
+                    existing = c.execute(
+                        "SELECT weight FROM artist_weights WHERE profile_id = ? AND artist_key = ?",
+                        (prof["id"], a_key),
+                    ).fetchone()
+                    cur_w = float(existing["weight"]) if existing else 0.0
+                    new_w = max(WEIGHT_MIN, min(WEIGHT_MAX, cur_w + WEIGHT_DELTAS["play"]))
+                    c.execute(
+                        "INSERT INTO artist_weights (profile_id, artist_key, artist_name, weight, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(profile_id, artist_key) DO UPDATE SET "
+                        "artist_name=excluded.artist_name, weight=excluded.weight, updated_at=excluded.updated_at",
+                        (prof["id"], a_key, artist_save, new_w, now),
+                    )
+
+        self._run_write(_record_play)
+        result = {
+            "ok": True,
+            "profile": prof["name"],
+            "token_scope": token_scope,
+            "media_type": item["media_type"],
+            "item": item,
+            "playback": {
+                "ok": True,
+                "status": "playing",
+                "player_id": eff_player_id,
+                "player_name": eff_player_name,
+                "uri": item["uri"],
+            },
+        }
+        self._dedup_set("play_media", request_id, result, profile=str(profile or ""))
+        return result
+
     # ------------------------------------------------------------------
     # Recommendation engine ('My Wave')
     # ------------------------------------------------------------------
@@ -3423,11 +4269,29 @@ class WaveEngine:
         api_key = cfg["lastfm_api_key"]
         lim = min(max(int(limit), 1), 30)
 
-        def _read_ctx(c: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+        def _read_ctx(c: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any], str]:
             prof = self._resolve_profile(c, profile)
-            return dict(prof), self._load_profile_context(c, prof["id"])
+            pctx = self._load_profile_context(c, prof["id"])
+            fallback_name = ""
+            if (
+                prof["name"] != "Дом"
+                and not _clean_text(seed)
+                and not pctx["session"].get("seed")
+                and not pctx["top_artists"]
+                and not pctx["local_liked"]
+                and not pctx["playlist_items"]
+            ):
+                home_row = c.execute("SELECT id, name FROM profiles WHERE name = ?", ("Дом",)).fetchone()
+                if home_row:
+                    hctx = self._load_profile_context(c, home_row["id"])
+                    if hctx["top_artists"] or hctx["local_liked"]:
+                        pctx["top_artists"] = hctx["top_artists"]
+                        pctx["local_liked"] = hctx["local_liked"]
+                        pctx["weights"] = hctx["weights"]
+                        fallback_name = str(home_row["name"])
+            return dict(prof), pctx, fallback_name
 
-        prof, ctx = self._run_read(_read_ctx)
+        prof, ctx, cold_start_fallback = self._run_read(_read_ctx)
         sess = ctx["session"]
         eff_seed = _clean_text(seed) or sess.get("seed", "")
         eff_mood = normalize_key(_clean_text(mood, 60) or sess.get("mood", ""))
@@ -3638,6 +4502,7 @@ class WaveEngine:
             providers_used.append("local")
         return {
             "profile": prof["name"],
+            "cold_start_fallback": cold_start_fallback or None,
             "seed": eff_seed,
             "mood": eff_mood,
             "providers_used": providers_used,
@@ -3754,15 +4619,18 @@ class WaveEngine:
 
         resolved_uri = chosen.get("uri") or ""
         playback_res: dict[str, Any]
+        user_tok, token_scope = self._resolve_user_ma_token(cfg, prof["name"])
+        use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
+        eff_play_token = user_tok.reveal() if user_tok is not None else token
 
-        if cfg["ma_token"] and not token:
+        if token_scope in ("origin_mismatch", "config_error"):
             playback_res = {
                 "ok": False,
-                "status": "token_origin_mismatch",
-                "error": "Токен MA привязан к другому адресу; введите токен заново",
+                "status": token_scope,
+                "error": "Токен MA привязан к другому адресу или файл повреждён",
             }
         else:
-            player, p_err = self._resolve_ma_player(cfg["ma_url"], token, eff_player_id, eff_player_name)
+            player, p_err = self._resolve_ma_player(cfg["ma_url"], token or eff_play_token, eff_player_id, eff_player_name)
             if not player:
                 playback_res = p_err
             else:
@@ -3770,14 +4638,23 @@ class WaveEngine:
                 eff_player_name = player["name"]
                 try:
                     if not resolved_uri:
-                        found = self.ma.search_track(cfg["ma_url"], token, chosen["artist"], chosen["track"])
+                        if use_http:
+                            found = self.ma.search_media(cfg["ma_url"], eff_play_token, f"{chosen['artist']} {chosen['track']}", media_type="track", as_user=True)
+                        else:
+                            found = self.ma.search_track(cfg["ma_url"], eff_play_token, chosen["artist"], chosen["track"])
                         if found:
                             resolved_uri = found["uri"]
                     if resolved_uri:
-                        self.ma.play_media(cfg["ma_url"], token, eff_player_id, resolved_uri)
+                        if use_http:
+                            self.ma.call_as_user(cfg["ma_url"], user_tok, "player_queues/play_media", {"queue_id": eff_player_id, "media": [resolved_uri], "option": "play"})
+                        else:
+                            self.ma.play_media(cfg["ma_url"], eff_play_token, eff_player_id, resolved_uri)
                         playback_res = {"ok": True, "status": "playing", "player_id": eff_player_id, "player_name": eff_player_name, "uri": resolved_uri}
                     elif fallback_ma_next:
-                        self.ma.next_track(cfg["ma_url"], token, eff_player_id)
+                        if use_http:
+                            self.ma.call_as_user(cfg["ma_url"], user_tok, "player_queues/next", {"queue_id": eff_player_id})
+                        else:
+                            self.ma.next_track(cfg["ma_url"], eff_play_token, eff_player_id)
                         playback_res = {"ok": True, "status": "ma_next_fallback", "player_id": eff_player_id, "player_name": eff_player_name}
                     else:
                         playback_res = {"ok": False, "status": "not_found_in_ma", "error": "Трек не найден в библиотеке/провайдерах MA"}
@@ -3843,6 +4720,8 @@ class WaveEngine:
         return {
             "ok": True,
             "profile": prof["name"],
+            "token_scope": token_scope,
+            "cold_start_fallback": rec.get("cold_start_fallback"),
             "seed": rec["seed"],
             "mood": rec["mood"],
             "track": {
