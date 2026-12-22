@@ -221,7 +221,7 @@ def _strip_marked_block(text, start_marker, end_marker):
 
 def _supports_identity_forwarding(version_str):
     v = str(version_str or "").strip()
-    m = re.search(r"-id(\d+)$", v)
+    m = re.search(r"-id(\d+)(?:-[A-Za-z0-9._-]+)?$", v)
     return bool(m and int(m.group(1)) >= 3)
 
 
