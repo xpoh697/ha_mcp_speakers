@@ -1148,8 +1148,24 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
                     speech = "Сохранила лайк локально, но добавить в избранное Music Assistant не удалось."
                 else:
                     speech = "Поставила лайк."
+            elif fb_action == "dislike":
+                ncode, nres = _wave_panel_fastpath_request(
+                    "POST",
+                    "/api/wave/control",
+                    body={
+                        "profile": profile,
+                        "action": "next",
+                        "player_id": player_id,
+                        "player_name": player_name,
+                        "request_id": f"{request_id}:skip",
+                    },
+                    timeout=8,
+                )
+                skipped = bool(ncode == 200 and nres.get("ok"))
+                res["skipped"] = skipped
+                speech = "Поставила дизлайк, переключаю." if skipped else "Поставила дизлайк."
             else:
-                speech = "Поставила дизлайк." if fb_action == "dislike" else "Пропустила трек."
+                speech = "Пропустила трек."
         elif res.get("status") == "live_track_unavailable":
             speech = "Сейчас ничего не играет в Music Assistant."
         else:
