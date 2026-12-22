@@ -10,3 +10,5 @@ bd7b8ff789e67612e8e0cd227c24ac933bb804487cd7ba34e81a3046132bb934  /out/quasar-br
 dd4bb3aeccdb5989c3645246afc2f95a5ebd4f274f9af3635afbb73b751b01f4  /out/quasar-bridge-0.8.2-id8.patch
 d908b562c587c565d4590f541d76d6fd1880a4a55f3b5e8e01c2c042dd3e7e56  /out/quasar-bridge-0.8.2-id8-ma3-arm64
 5f967eb6828f5deae8be51adb5c1d01613d268c0b966f0b64a963d7b9def2c30  /out/quasar-bridge-0.8.2-id8-ma4-arm64
+36a5c9278da98b5e43b0905dbf4c3086854c56950d9fe9e4ff35c073567deaad  /out/quasar-bridge-0.8.2-id9-ma4-arm64
+f63202832d843cfb47c56d1316960755c2dd3e37e4ef8831dbb416b897790b04  /out/quasar-bridge-0.8.2-id9.patch
