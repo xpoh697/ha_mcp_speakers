@@ -46,7 +46,7 @@ LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
 LISTENBRAINZ_SIMILAR_ALGO = (
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
-HTTP_USER_AGENT = "ha_mcp_speakers/1.6.3 (https://github.com/xpoh1980/ha_mcp_speakers)"
+HTTP_USER_AGENT = "ha_mcp_speakers/1.6.5 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
 LIVE_PROBE_COALESCE_SECONDS = 2.0
@@ -4810,11 +4810,18 @@ class WaveEngine:
         players_by_id = {p["player_id"]: p for p in players if p.get("player_id")}
         candidate_qids: list[str] = []
         if loc_pid:
-            candidate_qids.append(loc_pid)
             lp = players_by_id.get(loc_pid)
-            if lp and _is_valid_player_id(lp.get("synced_to") or ""):
-                candidate_qids.append(lp["synced_to"])
-        candidate_qids.append(target_qid)
+            if lp:
+                l_active = _clean_text(lp.get("active_source") or "", 120)
+                if l_active and l_active != loc_pid and _is_valid_player_id(l_active):
+                    candidate_qids.append(l_active)
+                l_sync = _clean_text(lp.get("synced_to") or "", 120)
+                if l_sync and l_sync != loc_pid and _is_valid_player_id(l_sync) and l_sync not in candidate_qids:
+                    candidate_qids.append(l_sync)
+            if loc_pid not in candidate_qids:
+                candidate_qids.append(loc_pid)
+        if target_qid not in candidate_qids:
+            candidate_qids.append(target_qid)
         for zn in ("all", "floor1", "floor2"):
             zp = self._match_zone_in_players(players, zn)
             if zp and zp["player_id"] not in candidate_qids:
@@ -4838,11 +4845,17 @@ class WaveEngine:
                     pass
 
         def _active_state(pid: str) -> str:
+            p = players_by_id.get(pid)
+            # If this player is currently driven by a sync group / different active_source,
+            # it does not own the playing queue itself.
+            if p:
+                p_active = _clean_text(p.get("active_source") or "", 120)
+                if p_active and p_active != pid and _is_valid_player_id(p_active):
+                    return ""
             q = queues_by_id.get(pid)
             st = _normalize_playback_state((q or {}).get("state") or "")
             if st in ("playing", "paused"):
                 return st
-            p = players_by_id.get(pid)
             pst = _normalize_playback_state((p or {}).get("playback_state") or (p or {}).get("state") or "")
             return pst if pst in ("playing", "paused") else ""
 
