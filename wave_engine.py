@@ -46,7 +46,7 @@ LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
 LISTENBRAINZ_SIMILAR_ALGO = (
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
-HTTP_USER_AGENT = "ha_mcp_speakers/1.6.1 (https://github.com/xpoh1980/ha_mcp_speakers)"
+HTTP_USER_AGENT = "ha_mcp_speakers/1.6.3 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
 LIVE_PROBE_COALESCE_SECONDS = 2.0
@@ -1501,6 +1501,9 @@ class _MAWorker:
 
             if resp.get("error_code") is not None:
                 code = resp.get("error_code")
+                raw_det = str(resp.get("details") or "")
+                safe_det = _sanitize_error(raw_det, (token,))[:120]
+                print(f"[ma ws err] cmd={command} code={code} details={safe_det}", flush=True)
                 if code == 20:
                     await self._close_ws(target_ws=ws)
                     with self._state_lock:
@@ -1525,6 +1528,9 @@ class _MAWorker:
                 with self._state_lock:
                     self._last_status = exc.status
                     self._last_error = exc.message
+                raise
+            # Semantic MA API errors (e.g. end of queue on next) must not trip transport circuit breaker.
+            if exc.status == "ma_error":
                 raise
             self._record_failure(exc.status, exc.message)
             raise
@@ -1627,9 +1633,12 @@ class MusicAssistantClient:
             raise MusicAssistantError("offline", "Music Assistant недоступен") from None
         if isinstance(data, dict) and data.get("error_code"):
             code = int(data.get("error_code") or 0)
+            raw_det = str(data.get("details") or "")
+            safe_det = _sanitize_error(raw_det, (tok,))[:120]
+            print(f"[ma http err] cmd={command} code={code} details={safe_det}", flush=True)
             if code in (401, 403):
                 raise MusicAssistantError("user_not_permitted", "Недостаточно прав пользователя в Music Assistant")
-            raise MusicAssistantError("ma_error", "Music Assistant отклонил команду")
+            raise MusicAssistantError("ma_error", f"Music Assistant отклонил команду (код {code})")
         if isinstance(data, dict) and "result" in data:
             return data["result"]
         return data
@@ -3300,6 +3309,7 @@ class WaveEngine:
         expected_uri: str = "",
         allow_session_fallback: Optional[bool] = None,
         request_id: str = "",
+        wait_ma_favorite: bool = False,
     ) -> dict[str, Any]:
         cached_fb = self._dedup_get("feedback", request_id, profile=str(profile or ""))
         if cached_fb is not None:
@@ -3447,7 +3457,19 @@ class WaveEngine:
 
         res = self._run_write(_write)
         if act == "like" and sync_to_ma:
-            if self._enqueue_reverse_favorite(res["artist"], res["track"], uri_hint=resolved_uri, profile=res["profile"]):
+            if wait_ma_favorite:
+                fav_res = self._push_favorite_to_ma_detailed(
+                    res["artist"],
+                    res["track"],
+                    uri_hint=resolved_uri,
+                    profile=res["profile"],
+                    force=True,
+                )
+                res["ma_favorite_pushed"] = bool(fav_res["pushed"])
+                res["ma_favorite_sync"] = "pushed" if fav_res["pushed"] else fav_res["status"]
+                res["ma_favorite_error"] = fav_res["error"]
+                res["ma_favorite_token_scope"] = fav_res["token_scope"]
+            elif self._enqueue_reverse_favorite(res["artist"], res["track"], uri_hint=resolved_uri, profile=res["profile"]):
                 res["ma_favorite_sync"] = "queued"
             else:
                 res["ma_favorite_sync"] = "skipped"
@@ -3603,17 +3625,24 @@ class WaveEngine:
 
         return self._run_read(_read)
 
-    def _push_favorite_to_ma(self, artist: str, track: str, uri_hint: str = "", profile: str = "") -> bool:
-        """Best-effort push of a local like to MA favorites using the speaking user's token when configured."""
+    def _push_favorite_to_ma_detailed(
+        self,
+        artist: str,
+        track: str,
+        uri_hint: str = "",
+        profile: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Push a like to MA favorites with explicit status/error reporting (zero token leaks)."""
         cfg = self._get_raw_settings()
         target_name = profile or cfg["ma_favorite_profile"]
         user_tok, token_scope = self._resolve_user_ma_token(cfg, target_name)
         if token_scope in ("origin_mismatch", "config_error"):
-            return False
+            return {"pushed": False, "status": token_scope, "error": token_scope, "uri": "", "token_scope": token_scope}
         use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
         eff_token = user_tok.reveal() if user_tok is not None else ""
         if cfg["ma_token"] and not eff_token:
-            return False
+            return {"pushed": False, "status": "token_origin_mismatch", "error": "token_origin_mismatch", "uri": "", "token_scope": token_scope}
         t_key = make_track_key(artist, track)
 
         def _already_active(c: sqlite3.Connection) -> bool:
@@ -3627,33 +3656,59 @@ class WaveEngine:
             ).fetchone()
             return row is not None
 
-        if self._run_read(_already_active):
-            return True
+        if not force and self._run_read(_already_active):
+            return {"pushed": True, "status": "already_active", "error": "", "uri": "", "token_scope": token_scope}
+
+        def _search_uri() -> str:
+            if use_http:
+                found = self.ma.search_media(cfg["ma_url"], eff_token, f"{artist} {track}", media_type="track", as_user=True)
+            else:
+                found = self.ma.search_track(cfg["ma_url"], eff_token, artist, track)
+            cand = (found or {}).get("uri") or ""
+            return cand if is_safe_ma_uri(cand) else ""
+
+        def _call_add(target_uri: str) -> None:
+            if use_http:
+                self.ma.call_as_user(cfg["ma_url"], user_tok, "music/favorites/add_item", {"item": target_uri})
+            else:
+                self.ma.add_favorite(cfg["ma_url"], eff_token, target_uri)
+
         uri = uri_hint if is_safe_ma_uri(uri_hint) else ""
         if not uri:
             uri = self._lookup_local_safe_uri(artist, track)
         if not uri:
             try:
-                if use_http:
-                    found = self.ma.search_media(cfg["ma_url"], eff_token, f"{artist} {track}", media_type="track", as_user=True)
-                else:
-                    found = self.ma.search_track(cfg["ma_url"], eff_token, artist, track)
-                if found and is_safe_ma_uri(found.get("uri") or ""):
-                    uri = found["uri"]
+                uri = _search_uri()
             except Exception as exc:
-                print(f"[wave fav push warn] search failed: {_sanitize_error(exc, (eff_token,))}", flush=True)
-                return False
+                safe_err = _sanitize_error(exc, (eff_token,))
+                print(f"[wave fav push warn] search failed: {safe_err}", flush=True)
+                st = exc.status if isinstance(exc, MusicAssistantError) else "search_failed"
+                return {"pushed": False, "status": st, "error": safe_err, "uri": "", "token_scope": token_scope}
         if not uri or not is_safe_ma_uri(uri):
-            return False
+            print("[wave fav push warn] uri_not_found for like", flush=True)
+            return {"pushed": False, "status": "uri_not_found", "error": "uri_not_found", "uri": "", "token_scope": token_scope}
         try:
-            if use_http:
-                self.ma.call_as_user(cfg["ma_url"], user_tok, "music/favorites/add_item", {"item": uri})
-            else:
-                self.ma.add_favorite(cfg["ma_url"], eff_token, uri)
-            return True
+            _call_add(uri)
+            return {"pushed": True, "status": "ok", "error": "", "uri": uri, "token_scope": token_scope}
         except Exception as exc:
-            print(f"[wave fav push warn] add_favorite failed: {_sanitize_error(exc, (eff_token,))}", flush=True)
-            return False
+            st = exc.status if isinstance(exc, MusicAssistantError) else "add_failed"
+            # If MA rejected a non-library URI, retry once with a searched library URI.
+            if st == "ma_error" and not uri.lower().startswith("library://"):
+                try:
+                    alt_uri = _search_uri()
+                    if alt_uri and alt_uri != uri and alt_uri.lower().startswith("library://"):
+                        _call_add(alt_uri)
+                        return {"pushed": True, "status": "ok", "error": "", "uri": alt_uri, "token_scope": token_scope}
+                except Exception as exc2:
+                    exc = exc2
+                    st = exc2.status if isinstance(exc2, MusicAssistantError) else "add_failed"
+            safe_err = _sanitize_error(exc, (eff_token,))
+            print(f"[wave fav push warn] add_favorite failed (scope={token_scope}, status={st}): {safe_err}", flush=True)
+            return {"pushed": False, "status": st, "error": safe_err, "uri": uri, "token_scope": token_scope}
+
+    def _push_favorite_to_ma(self, artist: str, track: str, uri_hint: str = "", profile: str = "") -> bool:
+        """Best-effort push of a local like to MA favorites using the speaking user's token when configured."""
+        return bool(self._push_favorite_to_ma_detailed(artist, track, uri_hint=uri_hint, profile=profile)["pushed"])
 
     def _reverse_worker_loop(self) -> None:
         while not self._reverse_stop.is_set():
@@ -3663,7 +3718,9 @@ class WaveEngine:
                 if self._reverse_stop.is_set():
                     return
                 _, (artist, track, uri_hint, profile) = self._reverse_pending.popitem(last=False)
-            self._push_favorite_to_ma(artist, track, uri_hint=uri_hint, profile=profile)
+            res = self._push_favorite_to_ma_detailed(artist, track, uri_hint=uri_hint, profile=profile, force=False)
+            if not res["pushed"]:
+                print(f"[wave fav worker warn] status={res['status']} scope={res['token_scope']}", flush=True)
 
     def _sync_worker_loop(self) -> None:
         # Initial sync at startup establishes persistent WS listener and catches missed likes.
@@ -4578,6 +4635,23 @@ class WaveEngine:
             raise ValueError("Некорректное название плейлиста")
         return s
 
+    def _resolve_active_queue_id(self, ma_url: str, token: str, player_id: str, player: Optional[dict[str, Any]] = None) -> str:
+        """Resolve the active MA queue_id (follows synced_to group leader when present)."""
+        if isinstance(player, dict):
+            synced = _clean_text(player.get("synced_to") or "", 120)
+            if synced and _is_valid_player_id(synced):
+                return synced
+        if hasattr(self.ma, "get_active_queue"):
+            try:
+                aq = self.ma.get_active_queue(ma_url, token, player_id)
+                if isinstance(aq, dict):
+                    qid = _clean_text(aq.get("queue_id") or "", 120)
+                    if qid and _is_valid_player_id(qid):
+                        return qid
+            except Exception:
+                pass
+        return player_id
+
     def control_playback(
         self,
         profile: Any,
@@ -4681,14 +4755,43 @@ class WaveEngine:
                 self.ma.stop_playback(cfg["ma_url"], shared_token, pid)
                 new_state = "idle"
             elif act == "next":
-                self.ma.next_track(cfg["ma_url"], shared_token, pid)
-                new_state = "playing"
+                target_qid = self._resolve_active_queue_id(cfg["ma_url"], shared_token, pid, player)
+                try:
+                    self.ma.next_track(cfg["ma_url"], shared_token, target_qid)
+                    new_state = "playing"
+                except MusicAssistantError as next_exc:
+                    if next_exc.status != "ma_error":
+                        raise
+                    print(f"[wave control info] next on queue failed ({_sanitize_error(next_exc, (shared_token,))}); falling back to start_or_next", flush=True)
+                    wave_res = self.start_or_next(prof["name"], player_id=pid, player_name=pname)
+                    if not (wave_res.get("ok") and (wave_res.get("playback") or {}).get("ok")):
+                        raise
+                    with self._live_lock:
+                        if pid in self._live_players:
+                            self._live_players[pid]["state"] = "playing"
+                            self._live_players[pid]["playback_state"] = "playing"
+                    fb_res = {
+                        "ok": True,
+                        "profile": prof["name"],
+                        "action": act,
+                        "token_scope": wave_res.get("token_scope") or token_scope,
+                        "status": "wave_next_fallback",
+                        "player_id": pid,
+                        "player_name": pname,
+                        "track": wave_res.get("track"),
+                        "playback": wave_res.get("playback"),
+                        "playback_state": "playing",
+                    }
+                    self._dedup_set("control", request_id, fb_res, profile=str(profile or ""))
+                    return fb_res
             elif act == "prev":
-                self.ma.prev_track(cfg["ma_url"], shared_token, pid)
+                target_qid = self._resolve_active_queue_id(cfg["ma_url"], shared_token, pid, player)
+                self.ma.prev_track(cfg["ma_url"], shared_token, target_qid)
                 new_state = "playing"
             elif act == "seek":
                 assert num_val is not None
-                self.ma.seek_queue(cfg["ma_url"], shared_token, pid, num_val)
+                target_qid = self._resolve_active_queue_id(cfg["ma_url"], shared_token, pid, player)
+                self.ma.seek_queue(cfg["ma_url"], shared_token, target_qid, num_val)
                 new_state = pstate or "playing"
             elif act == "volume_up":
                 self.ma.volume_up(cfg["ma_url"], eff_token, pid, as_user=use_http)
@@ -5732,18 +5835,19 @@ class WaveEngine:
 
                 if not add_uris or not _is_current():
                     return
+                target_qid = self._resolve_active_queue_id(ma_url, play_token, player_id)
                 if use_http:
                     self.ma.call_as_user(
                         ma_url,
                         user_tok,
                         "player_queues/play_media",
-                        {"queue_id": player_id, "media": add_uris, "option": "add"},
+                        {"queue_id": target_qid, "media": add_uris, "option": "add"},
                     )
                 else:
-                    self.ma.play_media_items(ma_url, play_token, player_id, add_uris, option="add")
-            except Exception:
-                # Best-effort background preload: never crash caller or leak secrets.
-                pass
+                    self.ma.play_media_items(ma_url, play_token, target_qid, add_uris, option="add")
+            except Exception as exc:
+                safe_err = _sanitize_error(exc, (play_token,))
+                print(f"[wave preload warn] failed to append {len(candidates)} tracks: {safe_err}", flush=True)
 
         threading.Thread(target=_worker, name=f"wave-preload-{prof_id}-{gen}", daemon=True).start()
 

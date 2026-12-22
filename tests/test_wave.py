@@ -3681,3 +3681,120 @@ def test_playback_queue_ma_live_window_local_fallback_and_http_endpoint(tmp_path
         assert ma.played_single[1] not in ma.played_batch[1]
     finally:
         eng.close()
+
+
+def test_control_next_synced_queue_fallback_and_sync_favorite_push(tmp_path, monkeypatch):
+    class _FakeDiagMA:
+        def __init__(self):
+            self.next_calls = []
+            self.next_fail_ma_error = False
+            self.add_calls = []
+            self.fail_non_lib = False
+            self.fail_all_add = False
+            self.played = []
+
+        def set_event_handler(self, cb):
+            pass
+
+        def close(self):
+            pass
+
+        def get_players(self, ma_url, token):
+            return [
+                {
+                    "player_id": "ma_cab",
+                    "name": "Cab",
+                    "available": True,
+                    "enabled": True,
+                    "state": "playing",
+                    "playback_state": "playing",
+                    "synced_to": "group_all",
+                }
+            ]
+
+        def get_player_queues(self, ma_url, token):
+            return [
+                {
+                    "queue_id": "group_all",
+                    "state": "playing",
+                    "active": True,
+                    "current_item": {
+                        "artist": "Кино",
+                        "title": "Группа крови",
+                        "uri": "deezer://track/77",
+                        "media_type": "track",
+                    },
+                }
+            ]
+
+        def next_track(self, ma_url, token, queue_id):
+            self.next_calls.append(queue_id)
+            if self.next_fail_ma_error:
+                raise we.MusicAssistantError("ma_error", "Ошибка MA API (код 1)")
+
+        def search_track(self, ma_url, token, artist, track, limit=5):
+            return {"uri": "library://track/777", "artist": artist, "track": track, "provider": "library"}
+
+        def search_media(self, ma_url, token, query, media_type="auto", limit=5, as_user=False):
+            return {"uri": "library://track/777", "artist": "Кино", "track": "Группа крови", "provider": "library"}
+
+        def play_media(self, ma_url, token, queue_id, uri):
+            self.played.append((queue_id, uri))
+
+        def add_favorite(self, ma_url, token, uri):
+            self.add_calls.append(uri)
+            if self.fail_all_add:
+                raise we.MusicAssistantError("ma_error", f"fail secret={token}")
+            if self.fail_non_lib and not uri.startswith("library://"):
+                raise we.MusicAssistantError("ma_error", "Ошибка MA API (код 1)")
+
+    ma = _FakeDiagMA()
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok_secret_xyz"}, ma=ma)
+    try:
+        # 1) next on synced speaker uses group_all queue_id.
+        res_ok = eng.control_playback("Виталий", "next", player_id="ma_cab")
+        assert res_ok["ok"] is True
+        assert ma.next_calls == ["group_all"]
+
+        # 2) next hitting ma_error falls back cleanly to start_or_next.
+        ma.next_fail_ma_error = True
+        eng.add_playlist_item(eng.create_playlist("Виталий", "Seed")["id"], "Кино", "Звезда")
+        res_fb = eng.control_playback("Виталий", "next", player_id="ma_cab")
+        assert res_fb["ok"] is True and res_fb["status"] == "wave_next_fallback"
+        assert res_fb["track"]["track"] == "Звезда"
+        assert ma.played
+
+        # 3) Explicit like with wait_ma_favorite=True bypasses stale ma_favorites_sync active=1
+        # and retries once with library:// URI if non-library URI returns ma_error.
+        with eng._connect() as conn:
+            pid = conn.execute("SELECT id FROM profiles WHERE name = ?", ("Виталий",)).fetchone()["id"]
+            conn.execute(
+                "INSERT INTO ma_favorites_sync (profile_id, track_key, artist, track, ma_uri, ma_item_id, active, updated_at) "
+                "VALUES (?, ?, 'Кино', 'Группа крови', 'deezer://track/77', '77', 1, '2026-12-22T00:00:00+00:00')",
+                (pid, we.make_track_key("Кино", "Группа крови")),
+            )
+            conn.commit()
+        ma.fail_non_lib = True
+        fb_ok = eng.record_feedback("Виталий", "like", "Кино", "Группа крови", wait_ma_favorite=True)
+        assert fb_ok["ok"] is True and fb_ok["ma_favorite_pushed"] is True
+        assert ma.add_calls == ["deezer://track/77", "library://track/777"]
+
+        # 4) Failed favorite push reports ma_favorite_pushed=False without leaking tokens.
+        ma.fail_all_add = True
+        fb_fail = eng.record_feedback("Виталий", "like", "Кино", "Группа крови", wait_ma_favorite=True)
+        assert fb_fail["ok"] is True and fb_fail["ma_favorite_pushed"] is False
+        assert "tok_secret_xyz" not in (fb_fail.get("ma_favorite_error") or "")
+
+        # 5) server.py /music/v1/feedback passes wait_ma_favorite=True and speaks honestly on MA failure.
+        seen_payloads = []
+        monkeypatch.setattr(server, "_wave_panel_fastpath_request", lambda m, p, body=None, timeout=10: (
+            seen_payloads.append(body),
+            (200, {"ok": True, "ma_favorite_pushed": False, "ma_favorite_sync": "ma_error"}),
+        )[1])
+        sp = {"id": "mini3-cabinet", "music_provider": "music_assistant", "ma_player_id": "ma_cab", "ma_player_name": "Cabinet"}
+        ctx = server.IdentityContext(speaker_id="mini3-cabinet", profile="Виталий", forwarded=True, nonce="0123456789abcdef0123456789abcdef")
+        code, out = server._handle_music_fastpath("feedback", {"action": "like"}, ctx, sp)
+        assert code == 200 and seen_payloads[-1]["wait_ma_favorite"] is True
+        assert "локально" in out["speech"]
+    finally:
+        eng.close()

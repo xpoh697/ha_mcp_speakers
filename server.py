@@ -1084,11 +1084,18 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
             "player_id": player_id,
             "player_name": player_name,
             "allow_session_fallback": False,
+            "wait_ma_favorite": True,
             "request_id": request_id,
         }
         code, res = _wave_panel_fastpath_request("POST", "/api/wave/feedback", body=payload, timeout=8)
         if code == 200 and res.get("ok"):
-            speech = "Поставила лайк." if fb_action == "like" else ("Поставила дизлайк." if fb_action == "dislike" else "Пропустила трек.")
+            if fb_action == "like":
+                if res.get("ma_favorite_pushed") is False:
+                    speech = "Сохранила лайк локально, но добавить в избранное Music Assistant не удалось."
+                else:
+                    speech = "Поставила лайк."
+            else:
+                speech = "Поставила дизлайк." if fb_action == "dislike" else "Пропустила трек."
         elif res.get("status") == "live_track_unavailable":
             speech = "Сейчас ничего не играет в Music Assistant."
         else:

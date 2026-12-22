@@ -3385,6 +3385,7 @@ class Handler(BaseHTTPRequestHandler):
                 expected_uri=body.get("expected_uri") or "",
                 allow_session_fallback=allow_fb,
                 request_id=body.get("request_id") or "",
+                wait_ma_favorite=bool(body.get("wait_ma_favorite", False)),
             )
             return self._json(200, res)
         if path == "/api/wave/play":
