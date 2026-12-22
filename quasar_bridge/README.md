@@ -1,9 +1,9 @@
-# Патч и файлы `quasar-bridge` (`0.8.2-id10-ma4`)
+# Патч и файлы `quasar-bridge` (`0.8.2-id11-ma4`)
 
 Эта папка содержит патч и документацию для модифицированного `quasar-bridge` (arm64), который работает в связке с аддоном `ha_mcp_speakers` **v1.6.4+**.
 
 ## Содержимое
-- `quasar-bridge-0.8.2-id10.patch` (17 файлов, SHA-256: `6d11dab6586779503fb36b5918584b238f1e490f29a14aefb9cd4f66881e5990`) — полный унифицированный патч поверх официального `skrashevich/quasar-bridge` **v0.8.2**:
+- `quasar-bridge-0.8.2-id11.patch` (19 файлов, SHA-256: `b5ee58d10071271f008ff2622cc3543d772d1e1bd1f85e32ad9f8058a3dfc2a7`) — полный унифицированный патч поверх официального `skrashevich/quasar-bridge` **v0.8.2**:
   - `MatchedUser` (`TEventSource_VoiceprintMatch`) + локальный `user_identity.json` (см. [USER_IDENTITY.md](USER_IDENTITY.md));
   - проброс opaque `mcp_user_id` через HMAC-SHA256 (`X-Quasar-*`, `forward_mcp_headers`);
   - двухэшелонная быстрая маршрутизация музыки **без LLM**:
@@ -30,14 +30,21 @@
   - Изменения **`id10`** (поверх `id9` + `ma4`):
     - быстрый запрос текущего трека (`Action: "status"` → `POST /music/v1/status`): точные фразы «кто играет», «кто поёт», «кто это поёт», «что играет», «что сейчас играет», «что за песня/трек/музыка», «какая песня/какой трек (играет)», «как называется (эта/этот) песня/трек», «назови песню/трек», «кто исполняет» — возвращает `speech` (или «Сейчас ничего не играет.»), обновляет кэш `maActive`/`maState`, не перехватывает длинные фразы и отрицания («кто играет в футбол», «не говори кто играет»);
     - запуск «Моей волны» аддона (`wave_start`) оставлен **только** на «поставь (мою) волну» (в т.ч. с настроением/зоной); «включи музыку», «поставь музыку», «запусти музыку», «сыграй музыку», «включи какую-нибудь музыку», «поставь что-нибудь послушать», «включи мою волну», «мой микс» и др. **не перехватываются** ни в Эшелоне 1, ни в Эшелоне 2 (`ShouldInterceptCloudAudio`), чтобы запускалась родная «Моя волна» из Яндекса.
-- `quasar-bridge-0.8.2-id9.patch`, `quasar-bridge-0.8.2-id8.patch`, `quasar-bridge-0.8.2-id7.patch`, `quasar-bridge-0.8.2-id6.patch`, `quasar-bridge-0.8.2-id5.patch`, `quasar-bridge-0.8.2-id4.patch` — предыдущие патчи (оставлены для истории/отката).
+  - Изменения **`id11`** (поверх `id10` + `ma4`):
+    - **внешний hot-reloadable `music_rules.json`** (`internal/music/rules.go`) рядом с `config.json` (например, `/data/opt/quasar-bridge/music_rules.json`): все списки фраз, regex (RE2) и флаг `intercept_cloud_audio` вынесены наружу, можно менять фразы и роутинг **без пересборки и без рестарта**;
+    - если файла нет — используются встроенные дефолты `id10`; поддерживаются частичные переопределения (`""` отключает regex, `[]` очищает список, отсутствующие поля берут дефолт);
+    - безопасность: `O_NOFOLLOW`, только регулярный файл `<= 128 КБ`, строгий JSON (`DisallowUnknownFields` + проверка хвоста), проверка RE2 и лимитов, при ошибке парсинга/удалении файла сохраняется last-known-good и пишется `slog.Warn`;
+    - потокобезопасный `atomic.Pointer[compiledRules]` (без блокировки `Parse`), hot-reload по **`SIGHUP`** и фоновый опрос `mtime`/`size` каждые **2 секунды** (`Watch`);
+    - в `diagnostics/api/status` добавлен флаг `music_rules_custom`.
+- `music_rules.example.json` — полный пример `music_rules.json` со всеми встроенными дефолтами `id10` (можно скопировать в `/data/opt/quasar-bridge/music_rules.json` и править только нужные поля).
+- `quasar-bridge-0.8.2-id10.patch`, `quasar-bridge-0.8.2-id9.patch`, `quasar-bridge-0.8.2-id8.patch`, `quasar-bridge-0.8.2-id7.patch`, `quasar-bridge-0.8.2-id6.patch`, `quasar-bridge-0.8.2-id5.patch`, `quasar-bridge-0.8.2-id4.patch` — предыдущие патчи (оставлены для истории/отката).
 - `USER_IDENTITY.md` — схема `user_identity.json`, политика PII, диагностика и настройка.
-- `SHA256SUMS.txt` — контрольные суммы сборок `0.8.2-ma2`, `0.8.2-id4-ma2`–`0.8.2-id9-ma4`, **`0.8.2-id10-ma4`** и патчей.
-- `quasar-bridge-0.8.2-id10-ma4-arm64` *(локальный файл в scratch, исключён из git, `28 932 125` байт, stripped `-s -w`, встроен `station-pcm-package -arch arm64`)* — актуальный объединённый бинарник:
-  - включает `quasar-bridge-0.8.2-id10.patch` (и всё из `id4`–`id9`),
+- `SHA256SUMS.txt` — контрольные суммы сборок `0.8.2-ma2`, `0.8.2-id4-ma2`–`0.8.2-id10-ma4`, **`0.8.2-id11-ma4`** и патчей.
+- `quasar-bridge-0.8.2-id11-ma4-arm64` *(локальный файл в scratch, исключён из git, `28 997 661` байт, stripped `-s -w`, встроен `station-pcm-package -arch arm64`)* — актуальный объединённый бинарник:
+  - включает `quasar-bridge-0.8.2-id11.patch` (и всё из `id4`–`id10`),
   - **и** `station-airplay` (`ma4`: мультирум + unity gain `0 dB` + лог `RTSP SET_PARAMETER volume`).
-  - SHA-256: `f624df82d9b12e378e7bc55e9d7251238de1910983963632003ef2f95dc17a03`
-- Предыдущие сборки (`0.8.2-id9-ma4`, `0.8.2-id8-ma4`, `0.8.2-id8-ma3`, `0.8.2-id8-ma2`, `0.8.2-id7-ma2`, `0.8.2-id6-ma2`, `0.8.2-id5-ma2`, `0.8.2-id4-ma2`) зафиксированы в [SHA256SUMS.txt](SHA256SUMS.txt) для отката.
+  - SHA-256: `244a98d7f85c68d598d8e6fd9124cea7e46fa94e8de23cba539a26e05b0b1715`
+- Предыдущие сборки (`0.8.2-id10-ma4`, `0.8.2-id9-ma4`, `0.8.2-id8-ma4`, `0.8.2-id8-ma3`, `0.8.2-id8-ma2`, `0.8.2-id7-ma2`, `0.8.2-id6-ma2`, `0.8.2-id5-ma2`, `0.8.2-id4-ma2`) зафиксированы в [SHA256SUMS.txt](SHA256SUMS.txt) для отката.
 
 ## Выкат и откат (на примере `mini3-cabinet`)
 При обновлении заменяйте **только бинарник** `/data/opt/quasar-bridge/app/bin/quasar-bridge` — не перезаписывайте `config.json` (там настройки AirPlay), `user_identity.json` и `runtime.env`:
@@ -49,7 +56,7 @@ cp -p /data/opt/quasar-bridge/app/bin/quasar-bridge /data/opt/quasar-bridge/app/
 # 2. Замена бинарника и проверка версии
 mv -f /data/opt/quasar-bridge/app/bin/quasar-bridge.new /data/opt/quasar-bridge/app/bin/quasar-bridge
 chmod 0755 /data/opt/quasar-bridge/app/bin/quasar-bridge
-/data/opt/quasar-bridge/app/bin/quasar-bridge -v   # ожидается 0.8.2-id10-ma4
+/data/opt/quasar-bridge/app/bin/quasar-bridge -v   # ожидается 0.8.2-id11-ma4
 
 # 3. Перезапуск и проверка
 sh /data/opt/quasar-bridge/app/control.sh restart
