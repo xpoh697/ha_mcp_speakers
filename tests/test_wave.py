@@ -3798,3 +3798,105 @@ def test_control_next_synced_queue_fallback_and_sync_favorite_push(tmp_path, mon
         assert "локально" in out["speech"]
     finally:
         eng.close()
+
+
+def test_zone_dynamic_resolution_transfer_idle_wave_and_fastpath(tmp_path, monkeypatch):
+    class _FakeZoneMA:
+        def __init__(self):
+            self.transfers = []
+            self.played = []
+            self.queues = [
+                {"queue_id": "ma_cab", "state": "playing", "active": True},
+            ]
+            self.include_floor2 = False
+            self.cab_state = "playing"
+
+        def set_event_handler(self, cb):
+            pass
+
+        def close(self):
+            pass
+
+        def get_players(self, ma_url, token):
+            ps = [
+                {"player_id": "ma_cab", "name": "Яндекс мини (кабинет)", "type": "player", "available": True, "enabled": True, "state": self.cab_state, "playback_state": self.cab_state},
+                {"player_id": "grp_1", "name": "1й_этаж", "type": "sync_group", "group_members": ["ma_cab"], "available": True, "enabled": True, "state": "idle", "playback_state": "idle"},
+                {"player_id": "grp_all", "name": "Везде", "type": "sync_group", "group_members": ["ma_cab"], "available": True, "enabled": True, "state": "idle", "playback_state": "idle"},
+            ]
+            if self.include_floor2:
+                ps.append({"player_id": "grp_2", "name": "2й_этаж", "type": "sync_group", "group_members": ["ma_cab"], "available": True, "enabled": True, "state": "idle", "playback_state": "idle"})
+            return ps
+
+        def get_player_queues(self, ma_url, token):
+            return list(self.queues)
+
+        def transfer_queue(self, ma_url, token, src, dst, auto_play=True):
+            self.transfers.append((src, dst, auto_play))
+
+        def search_track(self, ma_url, token, artist, track, limit=5):
+            return {"uri": "library://track/901", "artist": artist, "track": track}
+
+        def play_media(self, ma_url, token, qid, uri):
+            self.played.append((qid, uri))
+
+    ma = _FakeZoneMA()
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok_z"}, ma=ma)
+    try:
+        # 1) Dynamic resolution matches normalized "1й_этаж" and "Везде", rejects invalid zone.
+        r1 = eng.resolve_zone_target("floor1", local_player_id="ma_cab")
+        assert r1["ok"] is True and r1["player_id"] == "grp_1"
+        r_all = eng.resolve_zone_target("all", local_player_id="ma_cab")
+        assert r_all["ok"] is True and r_all["player_id"] == "grp_all"
+        r_miss = eng.resolve_zone_target("floor2", local_player_id="ma_cab")
+        assert r_miss["ok"] is False and r_miss["status"] == "zone_not_found"
+        with pytest.raises(ValueError):
+            eng.resolve_zone_target("basement")
+
+        # 2) Active queue playing on ma_cab -> transfer_queue to grp_1 with auto_play=True.
+        tr = eng.control_playback("Виталий", "zone", zone="floor1", player_id="ma_cab")
+        assert tr["ok"] is True and tr["status"] == "transferred"
+        assert ma.transfers == [("ma_cab", "grp_1", True)]
+
+        # 3) Paused queue -> transfer_queue with auto_play=False.
+        ma.queues = [{"queue_id": "grp_1", "state": "paused", "active": True}]
+        ma.cab_state = "idle"
+        tr2 = eng.control_playback("Виталий", "zone", zone="all", player_id="ma_cab")
+        assert tr2["ok"] is True and tr2["status"] == "transferred"
+        assert ma.transfers[-1] == ("grp_1", "grp_all", False)
+
+        # 4) All idle -> starts My Wave directly on target group!
+        ma.queues = []
+        ma.cab_state = "idle"
+        eng.add_playlist_item(eng.create_playlist("Виталий", "Seed")["id"], "Кино", "Пачка сигарет")
+        tr_idle = eng.switch_zone("Виталий", "all", local_player_id="ma_cab")
+        assert tr_idle["ok"] is True and tr_idle["status"] == "wave_started"
+        assert ma.played[-1][0] == "grp_all"
+
+        # 5) server.py /music/v1/control zone validation + /music/v1/play zone resolution.
+        seen = []
+
+        def _fake_fp(method, path, body=None, timeout=10):
+            seen.append((method, path, body))
+            if path.startswith("/api/wave/resolve_zone"):
+                return 200, {"ok": True, "zone": "floor1", "player_id": "grp_1", "player_name": "1й_этаж"}
+            if path == "/api/wave/control":
+                return 200, {"ok": True, "status": "transferred", "zone": body["zone"]}
+            if path == "/api/wave/play":
+                return 200, {"ok": True, "item": {"artist": "Кино", "name": "Кукушка"}}
+            return 404, {"ok": False}
+
+        monkeypatch.setattr(server, "_wave_panel_fastpath_request", _fake_fp)
+        sp = {"id": "mini3-cabinet", "music_provider": "music_assistant", "ma_player_id": "ma_cab", "ma_player_name": "Cabinet"}
+        ctx = server.IdentityContext(speaker_id="mini3-cabinet", profile="Виталий", forwarded=True, nonce="0123456789abcdef0123456789abcdef")
+
+        code_bad, _ = server._handle_music_fastpath("control", {"action": "zone", "zone": "roof"}, ctx, sp)
+        assert code_bad == 400
+        code_z, out_z = server._handle_music_fastpath("control", {"action": "zone", "zone": "floor1"}, ctx, sp)
+        assert code_z == 200 and out_z["speech"] == "Переключаю на первый этаж."
+        assert seen[-1][2]["zone"] == "floor1"
+
+        code_p, out_p = server._handle_music_fastpath("play", {"kind": "media", "query": "кино", "zone": "floor1"}, ctx, sp)
+        assert code_p == 200 and out_p["ok"] is True
+        assert seen[-1][2]["player_id"] == "grp_1"
+    finally:
+        eng.close()

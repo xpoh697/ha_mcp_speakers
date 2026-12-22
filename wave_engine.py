@@ -71,6 +71,7 @@ MA_USER_TOKENS_MAX_BYTES = 64 * 1024
 MA_USER_HTTP_MAX_BYTES = 1024 * 1024
 MA_USER_HTTP_TIMEOUT_SECONDS = 8.0
 ALLOWED_MEDIA_TYPES = ("auto", "track", "artist", "album", "playlist", "radio")
+ALLOWED_ZONES = ("all", "floor1", "floor2", "local")
 ALLOWED_PLAYBACK_CONTROL_ACTIONS = (
     "pause",
     "resume",
@@ -81,7 +82,18 @@ ALLOWED_PLAYBACK_CONTROL_ACTIONS = (
     "volume_up",
     "volume_down",
     "volume_set",
+    "zone",
 )
+_ZONE_EXACT_NAMES: dict[str, tuple[str, ...]] = {
+    "all": ("везде", "все колонки", "все яндекс колонки", "all"),
+    "floor1": ("1й этаж", "1 й этаж", "1 этаж", "первый этаж", "этаж 1", "floor 1", "floor1"),
+    "floor2": ("2й этаж", "2 й этаж", "2 этаж", "второй этаж", "этаж 2", "floor 2", "floor2"),
+}
+_ZONE_SUBSTR_NAMES: dict[str, tuple[str, ...]] = {
+    "all": ("везде", "все колонки", "все яндекс"),
+    "floor1": ("1й этаж", "1 этаж", "первый этаж"),
+    "floor2": ("2й этаж", "2 этаж", "второй этаж"),
+}
 MAX_SEEK_SECONDS = 24 * 3600
 WAVE_QUEUE_PRELOAD_COUNT = 10
 DEDUP_TTL_SECONDS = 60.0
@@ -919,6 +931,7 @@ def _compact_ma_player(raw: Any) -> Optional[dict[str, Any]]:
         "active_source": active_source,
         "synced_to": synced_to,
         "group_members": group_members,
+        "type": _clean_text(raw.get("type") or "", 40).lower(),
         "current_media": cm,
         "volume_level": vol_level,
         "_compacted": True,
@@ -1970,6 +1983,25 @@ class MusicAssistantClient:
 
     def seek_queue(self, ma_url: str, token: str, queue_id: str, position: int) -> Any:
         return self.call(ma_url, token, "player_queues/seek", {"queue_id": queue_id, "position": int(position)})
+
+    def transfer_queue(
+        self,
+        ma_url: str,
+        token: str,
+        source_queue_id: str,
+        target_queue_id: str,
+        auto_play: bool = True,
+    ) -> Any:
+        src = _clean_text(source_queue_id, 120)
+        dst = _clean_text(target_queue_id, 120)
+        if not src or not _is_valid_player_id(src) or not dst or not _is_valid_player_id(dst):
+            raise MusicAssistantError("invalid_player_id", "Некорректный queue_id для переноса очереди")
+        return self.call(
+            ma_url,
+            token,
+            "player_queues/transfer",
+            {"source_queue_id": src, "target_queue_id": dst, "auto_play": bool(auto_play)},
+        )
 
     def volume_up(self, ma_url: str, token: str, player_id: str, as_user: bool = False) -> Any:
         args = {"player_id": player_id}
@@ -4652,6 +4684,249 @@ class WaveEngine:
                 pass
         return player_id
 
+    @staticmethod
+    def _normalize_zone_label(name: str) -> str:
+        s = _clean_text(name, 120).lower().replace("ё", "е")
+        s = re.sub(r"[_\-./]+", " ", s)
+        return " ".join(s.split())
+
+    def _match_zone_in_players(
+        self,
+        players: list[dict[str, Any]],
+        zone: str,
+        local_player_id: str = "",
+        local_player_name: str = "",
+    ) -> Optional[dict[str, Any]]:
+        if zone == "local":
+            if local_player_id:
+                for p in players:
+                    if p.get("player_id") == local_player_id:
+                        return p
+            if local_player_name:
+                want = self._normalize_zone_label(local_player_name)
+                for p in players:
+                    if self._normalize_zone_label(p.get("name") or "") == want:
+                        return p
+            return None
+
+        exact_names = _ZONE_EXACT_NAMES.get(zone, ())
+        substr_names = _ZONE_SUBSTR_NAMES.get(zone, ())
+
+        def _is_group(p: dict[str, Any]) -> bool:
+            return p.get("type") in ("group", "sync_group") or bool(p.get("group_members"))
+
+        def _rank(p: dict[str, Any]) -> tuple[int, int, int]:
+            norm = self._normalize_zone_label(p.get("name") or "")
+            if norm in exact_names:
+                tier = 0
+            elif any(re.search(rf"(?:^|\s){re.escape(tok)}(?:\s|$)", norm) for tok in substr_names):
+                tier = 1
+            else:
+                return (99, 99, 99)
+            return (tier, 0 if _is_group(p) else 1, 0 if p.get("available", True) else 1)
+
+        candidates = [(r, p) for p in players if (r := _rank(p))[0] < 99]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
+    def resolve_zone_target(
+        self,
+        zone: str,
+        local_player_id: str = "",
+        local_player_name: str = "",
+    ) -> dict[str, Any]:
+        z = _clean_text(zone, 20).lower()
+        if z not in ALLOWED_ZONES:
+            raise ValueError("Недопустимая зона воспроизведения")
+        cfg = self._get_raw_settings()
+        shared_token = self._effective_ma_token(cfg)
+        if cfg["ma_token"] and not shared_token:
+            return {"ok": False, "zone": z, "status": "token_origin_mismatch", "error": "Токен MA привязан к другому адресу"}
+        try:
+            players = self.ma.get_players(cfg["ma_url"], shared_token)
+        except MusicAssistantError as exc:
+            return {"ok": False, "zone": z, "status": exc.status, "error": exc.message}
+        target = self._match_zone_in_players(players, z, local_player_id=local_player_id, local_player_name=local_player_name)
+        if not target:
+            return {"ok": False, "zone": z, "status": "zone_not_found", "error": f"Зона «{z}» не найдена в Music Assistant"}
+        return {
+            "ok": True,
+            "zone": z,
+            "player_id": target["player_id"],
+            "player_name": target["name"],
+        }
+
+    def switch_zone(
+        self,
+        profile: Any,
+        zone: str,
+        local_player_id: str = "",
+        local_player_name: str = "",
+        request_id: str = "",
+    ) -> dict[str, Any]:
+        """Transfer active MA playback queue to a zone (all/floor1/floor2/local), or start My Wave if idle."""
+        z = _clean_text(zone, 20).lower()
+        if z not in ALLOWED_ZONES:
+            raise ValueError("Недопустимая зона воспроизведения")
+        cached = self._dedup_get("zone", request_id, profile=f"{profile or ''}:{z}")
+        if cached is not None:
+            cached["deduplicated"] = True
+            return cached
+
+        def _get_prof(c: sqlite3.Connection) -> dict[str, Any]:
+            return dict(self._resolve_profile(c, profile))
+
+        prof = self._run_read(_get_prof)
+        cfg = self._get_raw_settings()
+        shared_token = self._effective_ma_token(cfg)
+        if cfg["ma_token"] and not shared_token:
+            return {"ok": False, "profile": prof["name"], "zone": z, "status": "token_origin_mismatch", "error": "Токен MA привязан к другому адресу"}
+
+        loc_pid = _clean_text(local_player_id, 120)
+        if loc_pid and not _is_valid_player_id(loc_pid):
+            raise ValueError("Некорректный player_id")
+        loc_pname = _clean_text(local_player_name, 120)
+
+        try:
+            players = self.ma.get_players(cfg["ma_url"], shared_token)
+        except MusicAssistantError as exc:
+            return {"ok": False, "profile": prof["name"], "zone": z, "status": exc.status, "error": exc.message}
+
+        target = self._match_zone_in_players(players, z, local_player_id=loc_pid, local_player_name=loc_pname)
+        if not target:
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "zone": z,
+                "status": "zone_not_found",
+                "error": f"Зона «{z}» не найдена в Music Assistant",
+            }
+        target_qid = target["player_id"]
+        target_name = target["name"]
+
+        # Discover active source queue across local speaker, synced group, known zones, or any active player.
+        players_by_id = {p["player_id"]: p for p in players if p.get("player_id")}
+        candidate_qids: list[str] = []
+        if loc_pid:
+            candidate_qids.append(loc_pid)
+            lp = players_by_id.get(loc_pid)
+            if lp and _is_valid_player_id(lp.get("synced_to") or ""):
+                candidate_qids.append(lp["synced_to"])
+        candidate_qids.append(target_qid)
+        for zn in ("all", "floor1", "floor2"):
+            zp = self._match_zone_in_players(players, zn)
+            if zp and zp["player_id"] not in candidate_qids:
+                candidate_qids.append(zp["player_id"])
+
+        queues_by_id: dict[str, dict[str, Any]] = {}
+        if hasattr(self.ma, "get_player_queues"):
+            try:
+                for q in self.ma.get_player_queues(cfg["ma_url"], shared_token):
+                    if isinstance(q, dict) and q.get("queue_id"):
+                        queues_by_id[q["queue_id"]] = q
+            except Exception:
+                pass
+        if not queues_by_id and hasattr(self.ma, "get_active_queue"):
+            for cid in candidate_qids:
+                try:
+                    aq = self.ma.get_active_queue(cfg["ma_url"], shared_token, cid)
+                    if isinstance(aq, dict) and aq.get("queue_id"):
+                        queues_by_id[aq["queue_id"]] = aq
+                except Exception:
+                    pass
+
+        def _active_state(pid: str) -> str:
+            q = queues_by_id.get(pid)
+            st = _normalize_playback_state((q or {}).get("state") or "")
+            if st in ("playing", "paused"):
+                return st
+            p = players_by_id.get(pid)
+            pst = _normalize_playback_state((p or {}).get("playback_state") or (p or {}).get("state") or "")
+            return pst if pst in ("playing", "paused") else ""
+
+        src_qid = ""
+        src_state = ""
+        # Check playing first (priority order), then paused.
+        ordered_pids = list(candidate_qids) + [pid for pid in players_by_id if pid not in candidate_qids]
+        for want_state in ("playing", "paused"):
+            for cid in ordered_pids:
+                st = _active_state(cid)
+                if st == want_state:
+                    src_qid = cid
+                    src_state = st
+                    break
+            if src_qid:
+                break
+
+        def _persist_zone(c: sqlite3.Connection) -> None:
+            now = _utc_now()
+            c.execute(
+                "INSERT INTO wave_sessions (profile_id, player_id, player_name, seed, mood, current_artist, current_track, current_uri, source, updated_at) "
+                "VALUES (?, ?, ?, '', '', '', '', '', '', ?) "
+                "ON CONFLICT(profile_id) DO UPDATE SET player_id=excluded.player_id, player_name=excluded.player_name, updated_at=excluded.updated_at",
+                (prof["id"], target_qid, target_name, now),
+            )
+
+        if src_qid and src_qid == target_qid:
+            self._run_write(_persist_zone)
+            res = {
+                "ok": True,
+                "profile": prof["name"],
+                "zone": z,
+                "status": "already_on_zone",
+                "player_id": target_qid,
+                "player_name": target_name,
+                "playback_state": src_state,
+            }
+            self._dedup_set("zone", request_id, res, profile=f"{profile or ''}:{z}")
+            return res
+
+        if src_qid:
+            auto_play = src_state == "playing"
+            try:
+                self.ma.transfer_queue(cfg["ma_url"], shared_token, src_qid, target_qid, auto_play=auto_play)
+            except MusicAssistantError as exc:
+                return {
+                    "ok": False,
+                    "profile": prof["name"],
+                    "zone": z,
+                    "status": exc.status,
+                    "error": exc.message,
+                }
+            self._run_write(_persist_zone)
+            res = {
+                "ok": True,
+                "profile": prof["name"],
+                "zone": z,
+                "status": "transferred",
+                "source_queue_id": src_qid,
+                "player_id": target_qid,
+                "player_name": target_name,
+                "auto_play": auto_play,
+                "playback_state": src_state,
+            }
+            self._dedup_set("zone", request_id, res, profile=f"{profile or ''}:{z}")
+            return res
+
+        # Nothing playing anywhere in MA -> start My Wave on the target zone!
+        wave_res = self.start_or_next(prof["name"], player_id=target_qid, player_name=target_name)
+        pb = wave_res.get("playback") or {}
+        res = {
+            "ok": bool(wave_res.get("ok") and pb.get("ok")),
+            "profile": prof["name"],
+            "zone": z,
+            "status": "wave_started" if (wave_res.get("ok") and pb.get("ok")) else (pb.get("status") or "wave_failed"),
+            "player_id": target_qid,
+            "player_name": target_name,
+            "track": wave_res.get("track"),
+            "playback": pb,
+            "playback_state": "playing" if pb.get("ok") else "idle",
+        }
+        self._dedup_set("zone", request_id, res, profile=f"{profile or ''}:{z}")
+        return res
+
     def control_playback(
         self,
         profile: Any,
@@ -4660,19 +4935,28 @@ class WaveEngine:
         player_id: str = "",
         player_name: str = "",
         request_id: str = "",
+        zone: str = "",
     ) -> dict[str, Any]:
-        """Execute direct MA playback/volume control without any LLM involvement.
+        """Execute direct MA playback/volume/zone control without any LLM involvement.
 
-        Transport commands (pause/resume/stop/next/prev/seek) use the shared device-scoped
+        Transport commands (pause/resume/stop/next/prev/seek/zone) use the shared device-scoped
         token. Volume commands prefer the speaking user's token when configured and never
         silently fall back to the shared token on user-token 401/403 errors.
         """
+        act = normalize_key(action)
+        if act == "zone":
+            return self.switch_zone(
+                profile=profile,
+                zone=zone or (value if isinstance(value, str) else ""),
+                local_player_id=player_id,
+                local_player_name=player_name,
+                request_id=request_id,
+            )
         cached = self._dedup_get("control", request_id, profile=str(profile or ""))
         if cached is not None:
             cached["deduplicated"] = True
             return cached
 
-        act = normalize_key(action)
         if act not in ALLOWED_PLAYBACK_CONTROL_ACTIONS:
             raise ValueError("Недопустимое действие управления")
 

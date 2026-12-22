@@ -1,9 +1,9 @@
-# Патч и файлы `quasar-bridge` (`0.8.2-id6-ma2`)
+# Патч и файлы `quasar-bridge` (`0.8.2-id7-ma2`)
 
-Эта папка содержит патч и документацию для модифицированного `quasar-bridge` (arm64), который работает в связке с аддоном `ha_mcp_speakers` **v1.6.2**.
+Эта папка содержит патч и документацию для модифицированного `quasar-bridge` (arm64), который работает в связке с аддоном `ha_mcp_speakers` **v1.6.4**.
 
 ## Содержимое
-- `quasar-bridge-0.8.2-id6.patch` (17 файлов, SHA-256: `94a0a80d44121dd800af79c96c1820d2c99bcaa37aa97b89ea3f566080330390`) — полный унифицированный патч поверх официального `skrashevich/quasar-bridge` **v0.8.2**:
+- `quasar-bridge-0.8.2-id7.patch` (17 файлов, SHA-256: `bd7b8ff789e67612e8e0cd227c24ac933bb804487cd7ba34e81a3046132bb934`) — полный унифицированный патч поверх официального `skrashevich/quasar-bridge` **v0.8.2**:
   - `MatchedUser` (`TEventSource_VoiceprintMatch`) + локальный `user_identity.json` (см. [USER_IDENTITY.md](USER_IDENTITY.md));
   - проброс opaque `mcp_user_id` через HMAC-SHA256 (`X-Quasar-*`, `forward_mcp_headers`);
   - двухэшелонная быстрая маршрутизация музыки **без LLM**:
@@ -19,14 +19,17 @@
     - защищённый `включи/поставь <название>` (`Action: "play", SubAction: "media", MediaType: "auto"`) с Unicode-исключениями умного дома, безопасности, бытовой техники, комнат, режимов, таймеров, будильников, длительностей и URI-схем (`://`, `..`, `spotify:` и т.д.);
     - по умолчанию `включи/поставь/запусти/сыграй музыку`, `какую-нибудь музыку`, `что-нибудь послушать`, `музыку` → строго `wave_start` («Моя волна»);
     - фикс таймаута `wave_start`: `actionTimeout = 12s`, одиночный таймаут не включает `healthCooldown` (срабатывает после 3 подряд), а в `ha_mcp_speakers 1.6.2` (`wave_engine.py`) первый трек играет сразу, а остальные до 9 дозагружаются в фоне (`option="add"`).
-- `quasar-bridge-0.8.2-id5.patch`, `quasar-bridge-0.8.2-id4.patch` — предыдущие патчи (оставлены для истории/отката).
+  - Изменения **`id7`** (поверх `id6`):
+    - быстрый выбор/перенос зоны воспроизведения без LLM (`all` / `floor1` / `floor2` / `local`): команды «играй/включи/перенеси везде», «... на первом/втором этаже», «играй локально/здесь/тут», «перенеси сюда», а также хвостовой модификатор на `play`/`wave_start`/`play_playlist` («включи мою волну везде», «поставь Кино на первом этаже»);
+    - на стороне аддона `ha_mcp_speakers 1.6.4`: динамический поиск Sync Group Players (`1й_этаж`, `2й_этаж`, `Везде`) через `self.ma.get_players()`, перенос активной очереди через `player_queues/transfer` (`auto_play` если играла) или старт «Моей волны» на целевой зоне при `idle`, плюс `GET /api/wave/resolve_zone` для `POST /music/v1/play` с полем `zone`.
+- `quasar-bridge-0.8.2-id6.patch`, `quasar-bridge-0.8.2-id5.patch`, `quasar-bridge-0.8.2-id4.patch` — предыдущие патчи (оставлены для истории/отката).
 - `USER_IDENTITY.md` — схема `user_identity.json`, политика PII, диагностика и настройка.
-- `SHA256SUMS.txt` — контрольные суммы сборок `0.8.2-ma2`, **`0.8.2-id4-ma2`**, **`0.8.2-id5-ma2`**, **`0.8.2-id6-ma2`** и патчей.
-- `quasar-bridge-0.8.2-id6-ma2-arm64` *(локальный файл в scratch, исключён из git, stripped `-s -w`, встроен `station-pcm-package -arch arm64`)* — актуальный объединённый бинарник:
-  - включает `quasar-bridge-0.8.2-id6.patch` (и всё из `id4`/`id5`),
+- `SHA256SUMS.txt` — контрольные суммы сборок `0.8.2-ma2`, **`0.8.2-id4-ma2`**, **`0.8.2-id5-ma2`**, **`0.8.2-id6-ma2`**, **`0.8.2-id7-ma2`** и патчей.
+- `quasar-bridge-0.8.2-id7-ma2-arm64` *(локальный файл в scratch, исключён из git, `28 932 124` байт, stripped `-s -w`, встроен `station-pcm-package -arch arm64`)* — актуальный объединённый бинарник:
+  - включает `quasar-bridge-0.8.2-id7.patch` (и всё из `id4`–`id6`),
   - **и** фикс `station-airplay` (`ma2`) для мультирума в Music Assistant.
-  - SHA-256: `7e7ac5b6a4788323147c4e3f539d82e9fd60688dd473df8ff8f3dce71fe0194b`
-- `quasar-bridge-0.8.2-id5-ma2-arm64` *(SHA-256: `1a241bef70fd253f5519e677173e170e6f41d6bf03d90bad3b8a53827fa52805`)* и `quasar-bridge-0.8.2-id4-ma2-arm64` *(SHA-256: `c0751473494d04ddd28fa271e4e170f5eb96cae33c773c7b5cc4b999b8cce64d`)* — предыдущие сборки для отката.
+  - SHA-256: `4f15fec07409bdfe609b6f9a6463c8721dead6968c1cf139b643805f7b67ec42`
+- `quasar-bridge-0.8.2-id6-ma2-arm64` *(SHA-256: `7e7ac5b6a4788323147c4e3f539d82e9fd60688dd473df8ff8f3dce71fe0194b`)*, `quasar-bridge-0.8.2-id5-ma2-arm64` *(SHA-256: `1a241bef70fd253f5519e677173e170e6f41d6bf03d90bad3b8a53827fa52805`)* и `quasar-bridge-0.8.2-id4-ma2-arm64` *(SHA-256: `c0751473494d04ddd28fa271e4e170f5eb96cae33c773c7b5cc4b999b8cce64d`)* — предыдущие сборки для отката.
 
 ## Выкат и откат (на примере `mini3-cabinet`)
 При обновлении заменяйте **только бинарник** `/data/opt/quasar-bridge/app/bin/quasar-bridge` — не перезаписывайте `config.json` (там настройки AirPlay), `user_identity.json` и `runtime.env`:
@@ -38,7 +41,7 @@ cp -p /data/opt/quasar-bridge/app/bin/quasar-bridge /data/opt/quasar-bridge/app/
 # 2. Замена бинарника и проверка версии
 mv -f /data/opt/quasar-bridge/app/bin/quasar-bridge.new /data/opt/quasar-bridge/app/bin/quasar-bridge
 chmod 0755 /data/opt/quasar-bridge/app/bin/quasar-bridge
-/data/opt/quasar-bridge/app/bin/quasar-bridge -v   # ожидается 0.8.2-id6-ma2
+/data/opt/quasar-bridge/app/bin/quasar-bridge -v   # ожидается 0.8.2-id7-ma2
 
 # 3. Перезапуск и проверка
 sh /data/opt/quasar-bridge/app/control.sh restart

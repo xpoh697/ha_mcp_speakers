@@ -3277,6 +3277,13 @@ class Handler(BaseHTTPRequestHandler):
             player_id = (qs.get("player_id") or [""])[0]
             probe = (qs.get("probe") or ["1"])[0] != "0"
             return self._json(200, eng.get_status(profile=profile, probe_ma=probe, player_id=player_id))
+        if path == "/api/wave/resolve_zone":
+            zone = (qs.get("zone") or [""])[0]
+            player_id = (qs.get("player_id") or [""])[0]
+            player_name = (qs.get("player_name") or [""])[0]
+            if player_id and not _MA_PLAYER_ID_RE.fullmatch(player_id.strip()):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            return self._json(200, eng.resolve_zone_target(zone=zone, local_player_id=player_id, local_player_name=player_name))
         if path == "/api/wave/queue":
             profile = (qs.get("profile") or [None])[0]
             player_id = (qs.get("player_id") or [""])[0]
@@ -3440,6 +3447,7 @@ class Handler(BaseHTTPRequestHandler):
                 player_id=req_pid,
                 player_name=body.get("player_name") or "",
                 request_id=body.get("request_id") or "",
+                zone=body.get("zone") or "",
             )
             return self._json(200, res)
         if path == "/api/wave/queue/play_index":

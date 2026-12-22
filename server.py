@@ -46,6 +46,7 @@ ALLOWED_MCP_CONTROL_ACTIONS = (
     "volume_down",
     "volume_set",
 )
+ALLOWED_ZONES = {"all", "floor1", "floor2", "local"}
 ALLOWED_FASTPATH_CONTROL_ACTIONS = {
     "pause",
     "resume",
@@ -56,6 +57,7 @@ ALLOWED_FASTPATH_CONTROL_ACTIONS = {
     "volume_up",
     "volume_down",
     "volume_set",
+    "zone",
 }
 IDENTITY_MAX_SKEW_SECONDS = 60
 IDENTITY_NONCE_TTL_SECONDS = 120
@@ -953,6 +955,31 @@ def _fastpath_speech_play(res, fallback_kind="track"):
     return f"Включаю {title}." if title else "Включаю."
 
 
+def _fastpath_speech_zone(zone, res):
+    if not res.get("ok"):
+        if res.get("status") == "zone_not_found":
+            return {
+                "all": "Группа «Везде» не найдена в Music Assistant.",
+                "floor1": "Группа для первого этажа не найдена в Music Assistant.",
+                "floor2": "Группа для второго этажа не найдена в Music Assistant.",
+                "local": "Эта колонка не найдена в Music Assistant.",
+            }.get(zone, "Группа воспроизведения не найдена в Music Assistant.")
+        return "Не удалось переключить зону воспроизведения."
+    if res.get("status") == "wave_started":
+        return {
+            "all": "Включаю вашу волну везде.",
+            "floor1": "Включаю вашу волну на первом этаже.",
+            "floor2": "Включаю вашу волну на втором этаже.",
+            "local": "Включаю вашу волну здесь.",
+        }.get(zone, "Включаю вашу волну.")
+    return {
+        "all": "Играю везде.",
+        "floor1": "Переключаю на первый этаж.",
+        "floor2": "Переключаю на второй этаж.",
+        "local": "Играю только здесь.",
+    }.get(zone, "Переключила зону воспроизведения.")
+
+
 def _fastpath_speech_control(action, res):
     if not res.get("ok"):
         if res.get("status") == "user_not_permitted":
@@ -1015,11 +1042,30 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
 
     if action == "play":
         kind = _wave_clean_str(body.get("kind"), 20).lower() or "media"
+        target_player_id = player_id
+        target_player_name = player_name
+        raw_zone = body.get("zone")
+        if raw_zone is not None and str(raw_zone).strip() != "":
+            zone = _wave_clean_str(raw_zone, 20).lower()
+            if zone not in ALLOWED_ZONES:
+                return 400, {"ok": False, "error": "invalid_zone"}
+            if zone != "local":
+                zqs = urllib.parse.urlencode({"zone": zone, "player_id": player_id, "player_name": player_name})
+                zcode, zres = _wave_panel_fastpath_request("GET", f"/api/wave/resolve_zone?{zqs}", timeout=5)
+                if zcode != 200 or not zres.get("ok"):
+                    return (404 if zres.get("status") == "zone_not_found" else zcode), {
+                        **zres,
+                        "ok": False,
+                        "speech": _fastpath_speech_zone(zone, zres),
+                        "identity_forwarded": bool(req_ctx.forwarded),
+                    }
+                target_player_id = str(zres.get("player_id") or target_player_id)
+                target_player_name = str(zres.get("player_name") or target_player_name)
         if kind == "wave":
             payload = {
                 "profile": profile,
-                "player_id": player_id,
-                "player_name": player_name,
+                "player_id": target_player_id,
+                "player_name": target_player_name,
                 "seed": _wave_clean_str(body.get("seed"), 160),
                 "mood": _wave_clean_str(body.get("mood"), 60),
             }
@@ -1031,8 +1077,8 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
             payload = {
                 "profile": profile,
                 "name": _wave_clean_str(body.get("playlist_name") or body.get("name") or body.get("query"), 120),
-                "player_id": player_id,
-                "player_name": player_name,
+                "player_id": target_player_id,
+                "player_name": target_player_name,
                 "request_id": request_id,
             }
             code, res = _wave_panel_fastpath_request("POST", "/api/wave/play_playlist", body=payload, timeout=10)
@@ -1047,8 +1093,8 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
             "query": _wave_clean_str(body.get("query"), 160),
             "media_type": media_type,
             "radio_mode": bool(body.get("radio_mode", False)),
-            "player_id": player_id,
-            "player_name": player_name,
+            "player_id": target_player_id,
+            "player_name": target_player_name,
             "request_id": request_id,
         }
         code, res = _wave_panel_fastpath_request("POST", "/api/wave/play", body=payload, timeout=10)
@@ -1060,6 +1106,11 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
         ctrl_action = _wave_clean_str(body.get("action"), 20).lower()
         if ctrl_action not in ALLOWED_FASTPATH_CONTROL_ACTIONS:
             return 400, {"ok": False, "error": "invalid_control_action"}
+        zone = ""
+        if ctrl_action == "zone":
+            zone = _wave_clean_str(body.get("zone") or body.get("value"), 20).lower()
+            if zone not in ALLOWED_ZONES:
+                return 400, {"ok": False, "error": "invalid_zone"}
         payload = {
             "profile": profile,
             "action": ctrl_action,
@@ -1067,10 +1118,13 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
             "player_name": player_name,
             "request_id": request_id,
         }
-        if "value" in body and body["value"] is not None:
+        if ctrl_action == "zone":
+            payload["zone"] = zone
+        elif "value" in body and body["value"] is not None:
             payload["value"] = body["value"]
-        code, res = _wave_panel_fastpath_request("POST", "/api/wave/control", body=payload, timeout=6)
-        res["speech"] = _fastpath_speech_control(ctrl_action, res)
+        ctrl_timeout = 10 if ctrl_action == "zone" else 6
+        code, res = _wave_panel_fastpath_request("POST", "/api/wave/control", body=payload, timeout=ctrl_timeout)
+        res["speech"] = _fastpath_speech_zone(zone, res) if ctrl_action == "zone" else _fastpath_speech_control(ctrl_action, res)
         res["identity_forwarded"] = bool(req_ctx.forwarded)
         return code, res
 
