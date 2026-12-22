@@ -910,7 +910,7 @@ def sync_speaker_identity(speaker, enable=True, profile_mcp_ids=None):
             "fi; "
             "unset SECRET; "
             "RESTART_OUT=\"$(sh \"$BASE/app/control.sh\" restart 2>&1)\" || { rollback; echo 'RESTART_FAILED'; exit 1; }; "
-            "printf '%s\\n' \"$RESTART_OUT\" | grep -q 'Bridge healthy' || { rollback; echo 'HEALTH_FAILED'; exit 1; }; "
+            "printf '%s\\n' \"$RESTART_OUT\" | grep -Eq 'Bridge (started and )?healthy' || { rollback; echo 'HEALTH_FAILED'; exit 1; }; "
             "DIAG=\"\"; "
             "if command -v wget >/dev/null 2>&1; then DIAG=\"$(wget -qO- -T 5 http://127.0.0.1:2704/diagnostics/api/status 2>/dev/null || true)\"; "
             "elif command -v curl >/dev/null 2>&1; then DIAG=\"$(curl -sf --max-time 5 http://127.0.0.1:2704/diagnostics/api/status 2>/dev/null || true)\"; fi; "
