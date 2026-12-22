@@ -1287,6 +1287,17 @@ HTML_PAGE = """<!doctype html>
   .profile-btn { background: #131620; border: 1px solid var(--border); color: var(--text); padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 600; cursor: pointer; }
   .profile-btn.active { background: linear-gradient(135deg, var(--accent), var(--accent2)); border-color: transparent; color: #fff; }
   .now-playing { background: #12151f; border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 12px 0; }
+  .queue-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .queue-list { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+  .q-item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: #131620; font-size: 13px; }
+  .q-item.clickable { cursor: pointer; }
+  .q-item.clickable:hover { border-color: var(--accent); background: rgba(124,92,255,.08); }
+  .q-item.current { border-color: var(--accent); background: rgba(124,92,255,.14); font-weight: 600; }
+  .q-item.played { opacity: 0.55; }
+  .q-pos { min-width: 24px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .q-main { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .q-badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+  .q-badge.current { border-color: var(--accent); color: #fff; background: rgba(124,92,255,.28); }
   .pl-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; margin-top: 6px; background: #131620; }
   .pl-item.active { border-color: var(--accent); background: rgba(124,92,255,.1); }
   .pl-meta { font-size: 12px; color: var(--muted); }
@@ -1479,6 +1490,13 @@ HTML_PAGE = """<!doctype html>
         <button id="wSyncFavBtn" onclick="waveSyncFavorites()">↻ Синхронизировать ❤️</button>
       </div>
       <div id="wToast" class="toast"></div>
+      <div class="queue-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="hint" style="margin:0;font-weight:600;color:var(--text)">Очередь воспроизведения</div>
+          <span class="hint" id="wQueueMeta" style="margin:0">—</span>
+        </div>
+        <div id="wQueueList" class="queue-list"></div>
+      </div>
     </div>
 
     <div class="wave-grid">
@@ -2392,6 +2410,7 @@ function renderWaveProfiles() {
       renderWaveProfiles();
       renderWaveSelectedProfile(true);
       waveLoadPlaylists();
+      waveLoadQueue({force: true, allowExternal: true});
     });
     box.appendChild(btn);
   });
@@ -2521,6 +2540,7 @@ function onWavePlayerChange() {
   const sel = document.getElementById('wPlayer');
   waveState.selectedPlayerId = sel ? (sel.value || '') : '';
   waveRefreshStatus({force: true});
+  waveLoadQueue({force: true, allowExternal: true});
 }
 
 function applyWaveStatus(st, fillInputs = false) {
@@ -2558,6 +2578,7 @@ async function waveRefreshStatus({force = false} = {}) {
     const st = await api(waveStatusUrl(), {signal: ctrl.signal});
     if (seq !== waveState.refreshSeq) return;
     applyWaveStatus(st, false);
+    waveLoadQueue({allowExternal: false});
     scheduleWavePolling(5000);
   } catch (e) {
     if (e && e.name === 'AbortError') return;
@@ -2651,6 +2672,7 @@ async function waveRefresh() {
     document.getElementById('wCfgLfmStatus').textContent = cfg.has_lastfm_api_key ? '(сохранён)' : '(не задан)';
     document.getElementById('wCfgSyncInterval').value = (cfg.ma_sync_interval_seconds ?? 300);
     await waveLoadPlaylists();
+    await waveLoadQueue({force: true, allowExternal: true});
     scheduleWavePolling(5000);
   } catch (e) {
     if (e && e.name === 'AbortError') return;
@@ -2663,6 +2685,112 @@ async function waveRefresh() {
       waveState.refreshInFlight = false;
       waveState.abortCtrl = null;
     }
+  }
+}
+
+async function waveLoadQueue({force = false, allowExternal = true} = {}) {
+  const listEl = document.getElementById('wQueueList');
+  const metaEl = document.getElementById('wQueueMeta');
+  if (!listEl || !metaEl) return;
+  if (!force && waveState.queueInFlight) return;
+  if (waveState.queueAbortCtrl) {
+    waveState.queueAbortCtrl.abort();
+    waveState.queueAbortCtrl = null;
+  }
+  const seq = (waveState.queueSeq || 0) + 1;
+  waveState.queueSeq = seq;
+  const ctrl = new AbortController();
+  waveState.queueAbortCtrl = ctrl;
+  waveState.queueInFlight = true;
+  try {
+    const params = new URLSearchParams();
+    if (waveState.selectedProfile) params.set('profile', waveState.selectedProfile);
+    if (waveState.selectedPlayerId) params.set('player_id', waveState.selectedPlayerId);
+    params.set('limit', '25');
+    params.set('recs', allowExternal ? '1' : '0');
+    const data = await api('/api/wave/queue?' + params.toString(), {signal: ctrl.signal});
+    if (seq !== waveState.queueSeq) return;
+    const items = data.items || [];
+    const srcLabel = data.source === 'ma_queue'
+      ? 'Music Assistant'
+      : (data.source === 'wave_local' ? 'Локальная волна' : 'Пусто');
+    metaEl.textContent = items.length ? `${srcLabel} · ${items.length} треков` : srcLabel;
+    clearChildren(listEl);
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'hint';
+      empty.style.margin = '4px 0';
+      empty.textContent = 'Очередь воспроизведения пуста.';
+      listEl.appendChild(empty);
+      return;
+    }
+    items.forEach(it => {
+      const row = document.createElement('div');
+      row.className = 'q-item' + (it.state === 'current' ? ' current' : (it.state === 'played' ? ' played' : ''));
+      const pos = document.createElement('span');
+      pos.className = 'q-pos';
+      pos.textContent = String(it.position || '');
+      const main = document.createElement('span');
+      main.className = 'q-main';
+      main.textContent = (it.artist && it.title && it.artist.toLowerCase() !== it.title.toLowerCase())
+        ? `${it.title} — ${it.artist}`
+        : (it.title || it.artist || '—');
+      row.appendChild(pos);
+      row.appendChild(main);
+      const badge = document.createElement('span');
+      badge.className = 'q-badge' + (it.state === 'current' ? ' current' : '');
+      if (it.state === 'current') badge.textContent = '▶ Играет';
+      else if (it.state === 'played') badge.textContent = 'Было';
+      else badge.textContent = String(it.source || 'далее');
+      row.appendChild(badge);
+      if (data.source === 'ma_queue' && Number.isInteger(it.index) && it.index >= 0) {
+        row.className += ' clickable';
+        row.setAttribute('role', 'button');
+        row.tabIndex = 0;
+        row.title = 'Нажмите, чтобы включить этот трек из очереди Music Assistant';
+        const onPick = () => wavePlayQueueIndex(it.index, it.title, it.artist);
+        row.addEventListener('click', onPick);
+        row.addEventListener('keydown', ev => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            onPick();
+          }
+        });
+      }
+      listEl.appendChild(row);
+    });
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== waveState.queueSeq) return;
+    metaEl.textContent = 'Недоступно';
+  } finally {
+    if (waveState.queueAbortCtrl === ctrl) {
+      waveState.queueAbortCtrl = null;
+      waveState.queueInFlight = false;
+    }
+  }
+}
+
+async function wavePlayQueueIndex(index, title, artist) {
+  try {
+    const sel = document.getElementById('wPlayer');
+    const res = await api('/api/wave/queue/play_index', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        profile: waveState.selectedProfile,
+        player_id: (sel && sel.value) || waveState.selectedPlayerId || '',
+        index: index,
+      })
+    });
+    const label = (artist && title && artist.toLowerCase() !== title.toLowerCase())
+      ? `${title} — ${artist}`
+      : (title || artist || `#${index + 1}`);
+    wToast(res.ok ? `Переключено: ${label}` : (res.error || 'Не удалось переключить трек'), !!res.ok);
+    await waveRefreshStatus({force: true});
+    await waveLoadQueue({force: true, allowExternal: false});
+  } catch (e) {
+    wToast(e.message, false);
   }
 }
 
@@ -3149,6 +3277,15 @@ class Handler(BaseHTTPRequestHandler):
             player_id = (qs.get("player_id") or [""])[0]
             probe = (qs.get("probe") or ["1"])[0] != "0"
             return self._json(200, eng.get_status(profile=profile, probe_ma=probe, player_id=player_id))
+        if path == "/api/wave/queue":
+            profile = (qs.get("profile") or [None])[0]
+            player_id = (qs.get("player_id") or [""])[0]
+            if player_id and not _MA_PLAYER_ID_RE.fullmatch(player_id.strip()):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            raw_lim = (qs.get("limit") or ["25"])[0]
+            lim = min(50, max(1, int(raw_lim) if raw_lim.isdigit() else 25))
+            allow_recs = (qs.get("recs") or ["1"])[0] != "0"
+            return self._json(200, eng.get_playback_queue(profile=profile, player_id=player_id, limit=lim, allow_external_recs=allow_recs))
         if path == "/api/wave/identity_status":
             imap_count = 0
             try:
@@ -3299,6 +3436,23 @@ class Handler(BaseHTTPRequestHandler):
                 profile=body.get("profile") or "Дом",
                 action=body.get("action") or "",
                 value=body.get("value"),
+                player_id=req_pid,
+                player_name=body.get("player_name") or "",
+                request_id=body.get("request_id") or "",
+            )
+            return self._json(200, res)
+        if path == "/api/wave/queue/play_index":
+            if not _check_rate_limit(f"ctrl:{ip}", 60, 60.0):
+                return self._json(429, {"error": "Слишком много команд управления"})
+            body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            if "index" not in body:
+                return self._json(400, {"error": "Укажите index"})
+            res = eng.play_queue_index(
+                profile=body.get("profile") or "Дом",
+                index=body.get("index"),
                 player_id=req_pid,
                 player_name=body.get("player_name") or "",
                 request_id=body.get("request_id") or "",

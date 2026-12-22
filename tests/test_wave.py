@@ -3160,6 +3160,21 @@ def test_wave_control_and_playlist_mutations_with_user_token_isolation(tmp_path)
         def status_snapshot(self):
             return {"status": "connected", "error": "", "circuit_open": False}
 
+        def get_players(self, ma_url, token):
+            return [{"player_id": "ma_cab", "name": "Cab", "available": True, "enabled": True, "state": "playing", "playback_state": "playing"}]
+
+        def search_track(self, ma_url, token, artist, track):
+            return {"uri": f"library://track/{abs(hash((artist, track))) % 10000}", "artist": artist, "track": track}
+
+        def play_media_items(self, ma_url, token, qid, uris):
+            self.played_batch = (qid, list(uris))
+
+        def play_media(self, ma_url, token, qid, uri):
+            self.played_batch = (qid, [uri])
+
+        def play_queue_index(self, ma_url, token, qid, index):
+            self.jumped_index = (qid, index)
+
         def close(self):
             pass
 
@@ -3368,3 +3383,197 @@ def test_server_music_fastpath_hmac_canary_and_auth_split(tmp_path, monkeypatch)
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_playback_queue_ma_live_window_local_fallback_and_http_endpoint(tmp_path, monkeypatch):
+    class _FakeQueueMA:
+        def __init__(self):
+            self.fail = False
+            self.empty = False
+            self.last_items_args = None
+            self.omit_cur_index = False
+
+        def get_active_queue(self, ma_url, token, player_id):
+            if self.fail:
+                raise we.MusicAssistantError("offline", "down")
+            if self.empty:
+                return None
+            return we._compact_ma_queue({
+                "queue_id": player_id,
+                "state": "playing",
+                "active": True,
+                **({} if self.omit_cur_index else {"current_index": 7}),
+                "current_item": {
+                    "media_item": {
+                        "name": "Track 7",
+                        "uri": "library://track/7",
+                        "media_type": "track",
+                        "artists": [{"name": "Artist 7"}],
+                    }
+                },
+            })
+
+        def get_player_queues(self, ma_url, token):
+            return []
+
+        def get_queue_items(self, ma_url, token, queue_id, limit=25, offset=0):
+            self.last_items_args = (queue_id, limit, offset)
+            if self.fail:
+                raise we.MusicAssistantError("offline", "down")
+            if self.empty:
+                return []
+            out = []
+            for i in range(offset, offset + min(limit, 8)):
+                raw = {
+                    "name": f"Artist {i} - Track {i}",
+                    "media_item": {
+                        "name": f"Track {i}",
+                        "uri": f"http://evil.example/tok?t=secret" if i == 3 else f"library://track/{i}",
+                        "media_type": "track",
+                        "provider": "deezer",
+                        "duration": 180 + i,
+                        "artists": [{"name": f"Artist {i}"}],
+                    },
+                    "streamdetails": {"stream_title": "http://secret.local/stream?tok=abc"},
+                }
+                c = we._compact_ma_queue_item(raw, i)
+                if c is not None:
+                    out.append(c)
+            return out
+
+        def status_snapshot(self):
+            return {"status": "connected", "error": "", "circuit_open": False}
+
+        def get_players(self, ma_url, token):
+            return [{"player_id": "ma_cab", "name": "Cab", "available": True, "enabled": True, "state": "playing", "playback_state": "playing"}]
+
+        def search_track(self, ma_url, token, artist, track):
+            return {"uri": f"library://track/{abs(hash((artist, track))) % 10000}", "artist": artist, "track": track}
+
+        def play_media_items(self, ma_url, token, qid, uris):
+            self.played_batch = (qid, list(uris))
+
+        def play_media(self, ma_url, token, qid, uri):
+            self.played_batch = (qid, [uri])
+
+        def play_queue_index(self, ma_url, token, qid, index):
+            self.jumped_index = (qid, index)
+
+        def close(self):
+            pass
+
+    ma = _FakeQueueMA()
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok_123456"}, ma=ma)
+    try:
+        # 1) Live MA queue with windowing around current_index=7 (offset=max(0, 7-5)=2)
+        q = eng.get_playback_queue("Виталий", player_id="ma_cab", limit=25)
+        assert q["ok"] is True and q["source"] == "ma_queue"
+        assert ma.last_items_args == ("ma_cab", 25, 2)
+        assert q["current_index"] == 5  # index 7 inside window starting at 2
+        assert q["items"][0]["state"] == "played" and q["items"][0]["position"] == 3 and q["items"][0]["index"] == 2
+        assert q["items"][5]["state"] == "current" and q["items"][5]["title"] == "Track 7" and q["items"][5]["index"] == 7
+        assert q["items"][6]["state"] == "upcoming"
+        # Unsafe HTTP URI stripped!
+        assert q["items"][1]["uri"] == ""
+
+        # 2) Without current_index, matches current_item by URI.
+        ma.omit_cur_index = True
+        q2 = eng.get_playback_queue("Виталий", player_id="ma_cab", limit=25)
+        assert q2["ok"] is True and q2["source"] == "ma_queue"
+        assert any(it["state"] == "current" and it["title"] == "Track 7" for it in q2["items"])
+        ma.omit_cur_index = False
+
+        # 3) MA offline -> graceful fallback to local wave history + session + upcoming.
+        ma.fail = True
+        eng.add_playlist_item(eng.create_playlist("Виталий", "Seed")["id"], "Кино", "Кукушка")
+        with eng._connect() as conn:
+            pid = conn.execute("SELECT id FROM profiles WHERE name = ?", ("Виталий",)).fetchone()["id"]
+            conn.execute(
+                "INSERT INTO feedback (profile_id, artist, track, track_key, action, mood, created_at) "
+                "VALUES (?, 'Агата Кристи', 'Опиум', 'агата кристи::опиум', 'play', '', '2026-12-22T00:00:00+00:00')",
+                (pid,),
+            )
+            conn.execute(
+                "INSERT INTO wave_sessions (profile_id, player_id, player_name, seed, mood, current_artist, current_track, current_uri, source, updated_at) "
+                "VALUES (?, 'ma_cab', 'Cab', '', '', 'Наутилус', 'Крылья', 'library://track/99', 'local', '2026-12-22T00:01:00+00:00')",
+                (pid,),
+            )
+            conn.commit()
+        qf = eng.get_playback_queue("Виталий", player_id="ma_cab", limit=10)
+        assert qf["ok"] is True and qf["source"] == "wave_local"
+        states = [it["state"] for it in qf["items"]]
+        assert "played" in states and "current" in states
+        assert qf["items"][qf["current_index"]]["title"] == "Крылья"
+
+        # 3b) Poll mode (allow_external_recs=False) MUST NOT call recommend_candidates!
+        rec_calls = 0
+
+        def _spy_rec(*a, **kw):
+            nonlocal rec_calls
+            rec_calls += 1
+            return {"items": []}
+
+        monkeypatch.setattr(eng, "recommend_candidates", _spy_rec)
+        qf_poll = eng.get_playback_queue("Виталий", player_id="ma_cab", limit=10, allow_external_recs=False)
+        assert qf_poll["ok"] is True and qf_poll["source"] == "wave_local" and rec_calls == 0
+
+        # 4) HTTP GET /api/wave/queue + invalid player_id -> 400 + POST /api/wave/queue/play_index.
+        ma.fail = False
+        monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+        monkeypatch.setattr(panel, "_INTERNAL_TOKEN_ENFORCED", False)
+        srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/wave/queue?profile=%D0%92%D0%B8%D1%82%D0%B0%D0%BB%D0%B8%D0%B9&player_id=ma_cab&limit=25&recs=0", timeout=5) as resp:
+                assert resp.status == 200
+                body = json.loads(resp.read().decode("utf-8"))
+                assert body["source"] == "ma_queue" and body["items"]
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/wave/queue?player_id=../bad", timeout=5)
+            assert exc_info.value.code == 400
+
+            req_jump = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/wave/queue/play_index",
+                data=json.dumps({"profile": "Виталий", "player_id": "ma_cab", "index": 7}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_jump, timeout=5) as resp:
+                assert resp.status == 200
+                jbody = json.loads(resp.read().decode("utf-8"))
+                assert jbody["ok"] is True and jbody["index"] == 7
+                assert ma.jumped_index == ("ma_cab", 7)
+
+            for bad_idx in (-1, True, "7"):
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/wave/queue/play_index",
+                    data=json.dumps({"profile": "Виталий", "player_id": "ma_cab", "index": bad_idx}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with pytest.raises(urllib.error.HTTPError) as exc_bad:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                assert exc_bad.value.code == 400
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5) start_or_next preloads a batch of wave tracks into MA's own queue!
+        monkeypatch.setattr(eng, "recommend_candidates", lambda *a, **kw: {
+            "seed": "",
+            "mood": "",
+            "lastfm_configured": False,
+            "lastfm_used": False,
+            "lastfm_error": "",
+            "items": [
+                {"artist": f"Band {i}", "track": f"Song {i}", "uri": f"library://track/{100 + i}", "source": "deezer", "score": 1.0}
+                for i in range(6)
+            ],
+        })
+        st_res = eng.start_or_next("Виталий", player_id="ma_cab")
+        assert st_res["ok"] is True and st_res["playback"]["tracks_queued"] == 6
+        assert len(ma.played_batch[1]) == 6
+    finally:
+        eng.close()
