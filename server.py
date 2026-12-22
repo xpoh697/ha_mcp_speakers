@@ -998,6 +998,41 @@ def _fastpath_speech_control(action, res):
     }.get(action, "Готово.")
 
 
+def _resolve_native_yandex_eid(speaker_entry):
+    native_eid = str(speaker_entry.get("ha_entity_id") or speaker_entry.get("entity_id") or "").strip()
+    if native_eid or not HA_TOKEN:
+        return native_eid
+    refresh_states()
+    target_names = {
+        str(speaker_entry.get("name") or "").strip().lower(),
+        str(speaker_entry.get("ma_player_name") or "").strip().lower(),
+    } - {""}
+    for eid, st_obj in (_cache.get("states") or {}).items():
+        if not eid.startswith("media_player.yandex_station_"):
+            continue
+        fname = str((st_obj.get("attributes") or {}).get("friendly_name") or "").strip().lower()
+        if fname and any(fname in tn or tn in fname for tn in target_names):
+            return eid
+    return ""
+
+
+def _stop_native_yandex_if_playing(speaker_entry):
+    if not HA_TOKEN:
+        return
+    try:
+        native_eid = _resolve_native_yandex_eid(speaker_entry)
+        if not native_eid:
+            return
+        st_obj = ha_api("GET", f"/api/states/{urllib.parse.quote(native_eid, safe='')}")
+        ha_state = str((st_obj or {}).get("state") or "").strip().lower()
+        ha_src = str(((st_obj or {}).get("attributes") or {}).get("source") or "").strip().lower()
+        if ha_state == "playing" and (not ha_src or ha_src == "станция"):
+            ha_api("POST", "/api/services/media_player/media_stop", {"entity_id": native_eid})
+            time.sleep(0.2)
+    except Exception:
+        pass
+
+
 def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
     if action not in ALLOWED_MUSIC_FASTPATH_ACTIONS:
         return 404, {"ok": False, "error": "unknown_action"}
@@ -1031,20 +1066,7 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
         # routed to Yandex instead of MA AirPlay), prefer its live track over any stale MA session.
         native_cur = None
         try:
-            native_eid = str(speaker_entry.get("ha_entity_id") or speaker_entry.get("entity_id") or "").strip()
-            if not native_eid and HA_TOKEN:
-                refresh_states()
-                target_names = {
-                    str(speaker_entry.get("name") or "").strip().lower(),
-                    str(speaker_entry.get("ma_player_name") or "").strip().lower(),
-                } - {""}
-                for eid, st_obj in (_cache.get("states") or {}).items():
-                    if not eid.startswith("media_player.yandex_station_"):
-                        continue
-                    fname = str((st_obj.get("attributes") or {}).get("friendly_name") or "").strip().lower()
-                    if fname and any(fname in tn or tn in fname for tn in target_names):
-                        native_eid = eid
-                        break
+            native_eid = _resolve_native_yandex_eid(speaker_entry)
             if native_eid and HA_TOKEN:
                 st_obj = ha_api("GET", f"/api/states/{urllib.parse.quote(native_eid, safe='')}")
                 ha_state = str((st_obj or {}).get("state") or "").strip().lower()
@@ -1091,6 +1113,7 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
         }
 
     if action == "play":
+        _stop_native_yandex_if_playing(speaker_entry)
         kind = _wave_clean_str(body.get("kind"), 20).lower() or "media"
         target_player_id = player_id
         target_player_name = player_name
