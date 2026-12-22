@@ -46,7 +46,7 @@ _RAW_BIO_KEYS = frozenset({
     "puid", "uid", "origin_device_id", "voiceprint",
 })
 ALLOWED_MUSIC_PROVIDERS = ("yandex_music", "music_assistant")
-WAVE_MCP_TOOLS = ("ma_play", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist")
+WAVE_MCP_TOOLS = ("ma_play", "ma_control", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist")
 _MA_PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
 MA_PROMPT_START = "# <<MA_BLOCK v1>>"
 MA_PROMPT_END = "# <<END_MA_BLOCK>>"
@@ -302,9 +302,9 @@ def apply_music_provider_to_config(cfg, music_provider, ma_player_id="", ma_play
             f"{MA_PROMPT_START}\n"
             f"Для этой колонки музыкальный провайдер — Music Assistant. {target_hint} "
             f"Для запуска любой музыки (трек, артист, альбом, плейлист, радио), рекомендаций «Моя волна» и оценок треков используй инструменты MCP: "
-            f"ma_play, wave_start, wave_playlists, wave_play_playlist, wave_feedback, wave_status. "
+            f"ma_play, ma_control, wave_start, wave_playlists, wave_play_playlist, wave_feedback, wave_status. "
             f"Идентичность говорящего уже передаётся серверу автоматически — никогда не угадывай и не подставляй параметр profile "
-            f"для ma_play/wave_start/wave_feedback/wave_status. Если Music Assistant недоступен, честно сообщи об этом.\n"
+            f"для ma_play/ma_control/wave_start/wave_feedback/wave_status. Если Music Assistant недоступен, честно сообщи об этом.\n"
             f"{MA_PROMPT_END}"
         )
         prompt = (prompt + "\n\n" + ma_prompt).strip() if prompt else ma_prompt

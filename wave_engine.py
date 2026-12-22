@@ -1806,7 +1806,17 @@ class MusicAssistantClient:
             {"queue_id": queue_id, "media": [uri], "option": "play"},
         )
 
-    def play_media_items(self, ma_url: str, token: str, queue_id: str, uris: list[str]) -> Any:
+    def play_media_items(
+        self,
+        ma_url: str,
+        token: str,
+        queue_id: str,
+        uris: list[str],
+        option: str = "play",
+    ) -> Any:
+        if option not in ("play", "add", "next"):
+            raise ValueError(f"Недопустимый option для play_media_items: {option}")
+        opt = option
         safe_uris = [u for u in uris if is_safe_ma_uri(u)]
         if not safe_uris:
             raise MusicAssistantError("invalid_uri", "Нет допустимых URI медиа")
@@ -1814,7 +1824,7 @@ class MusicAssistantClient:
             ma_url,
             token,
             "player_queues/play_media",
-            {"queue_id": queue_id, "media": safe_uris[:100], "option": "play"},
+            {"queue_id": queue_id, "media": safe_uris[:100], "option": opt},
         )
 
     def get_playlists(self, ma_url: str, token: str, limit: int = 100, as_user: bool = False) -> list[dict[str, Any]]:
@@ -2057,6 +2067,9 @@ class WaveEngine:
         self._reverse_thread: Optional[threading.Thread] = None
         self._live_lock = threading.Lock()
         self._probe_lock = threading.Lock()
+        self._preload_lock = threading.Lock()
+        self._preload_gen: dict[int, int] = {}
+        self._closed = False
         self._live_players: dict[str, dict[str, Any]] = {}
         self._live_queues: dict[str, dict[str, Any]] = {}
         self._live_player_seq: dict[str, int] = {}
@@ -2351,6 +2364,8 @@ class WaveEngine:
                 os.umask(old_umask)
 
     def close(self) -> None:
+        with self._preload_lock:
+            self._closed = True
         self.stop_ma_sync()
         try:
             if hasattr(self.ma, "set_event_handler"):
@@ -5529,76 +5544,47 @@ class WaveEngine:
                         if found:
                             resolved_uri = found["uri"]
                     if resolved_uri:
-                        queue_uris: list[str] = [resolved_uri]
-                        seen_uris: set[str] = {_normalize_ma_uri(resolved_uri)}
-                        # Preload upcoming wave tracks into MA's own queue so users see
-                        # the full sequence directly in Music Assistant and can pick tracks there.
-                        for extra in items:
-                            if len(queue_uris) >= WAVE_QUEUE_PRELOAD_COUNT:
-                                break
-                            if extra is chosen:
-                                continue
-                            ex_uri = _clean_text(extra.get("uri") or "", 512)
-                            if ex_uri and not is_safe_ma_uri(ex_uri):
-                                ex_uri = ""
-                            if not ex_uri:
-                                ex_artist = _clean_text(extra.get("artist") or "")
-                                ex_track = _clean_text(extra.get("track") or "")
-                                if not (ex_artist or ex_track):
-                                    continue
-                                try:
-                                    if use_http:
-                                        ex_found = self.ma.search_media(
-                                            cfg["ma_url"],
-                                            eff_play_token,
-                                            f"{ex_artist} {ex_track}".strip(),
-                                            media_type="track",
-                                            as_user=True,
-                                        )
-                                    else:
-                                        ex_found = self.ma.search_track(
-                                            cfg["ma_url"],
-                                            eff_play_token,
-                                            ex_artist,
-                                            ex_track,
-                                        )
-                                    if ex_found and is_safe_ma_uri(ex_found.get("uri") or ""):
-                                        ex_uri = ex_found["uri"]
-                                except MusicAssistantError as exc:
-                                    if exc.status in ("offline", "auth_required", "user_not_permitted"):
-                                        break
-                                    continue
-                            if not ex_uri:
-                                continue
-                            norm_u = _normalize_ma_uri(ex_uri)
-                            if norm_u in seen_uris:
-                                continue
-                            seen_uris.add(norm_u)
-                            queue_uris.append(ex_uri)
-
-                        if len(queue_uris) > 1:
-                            if use_http:
-                                self.ma.call_as_user(
-                                    cfg["ma_url"],
-                                    user_tok,
-                                    "player_queues/play_media",
-                                    {"queue_id": eff_player_id, "media": queue_uris, "option": "play"},
-                                )
-                            elif hasattr(self.ma, "play_media_items"):
-                                self.ma.play_media_items(cfg["ma_url"], eff_play_token, eff_player_id, queue_uris)
-                            else:
-                                self.ma.play_media(cfg["ma_url"], eff_play_token, eff_player_id, resolved_uri)
-                        elif use_http:
-                            self.ma.call_as_user(cfg["ma_url"], user_tok, "player_queues/play_media", {"queue_id": eff_player_id, "media": [resolved_uri], "option": "play"})
+                        # Start the chosen track immediately so voice fast-path responds in ~1s;
+                        # resolve and append the remaining wave tracks asynchronously in background.
+                        if use_http:
+                            self.ma.call_as_user(
+                                cfg["ma_url"],
+                                user_tok,
+                                "player_queues/play_media",
+                                {"queue_id": eff_player_id, "media": [resolved_uri], "option": "play"},
+                            )
                         else:
                             self.ma.play_media(cfg["ma_url"], eff_play_token, eff_player_id, resolved_uri)
+
+                        extra_candidates = [x for x in items if x is not chosen][: max(0, WAVE_QUEUE_PRELOAD_COUNT - 1)]
+                        preload_scheduled = False
+                        if extra_candidates and (use_http or hasattr(self.ma, "play_media_items")):
+                            prof_id = int(prof["id"])
+                            with self._preload_lock:
+                                gen = self._preload_gen.get(prof_id, 0) + 1
+                                self._preload_gen[prof_id] = gen
+                                closed = self._closed
+                            if not closed:
+                                preload_scheduled = True
+                                self._spawn_wave_preload(
+                                    prof_id=prof_id,
+                                    gen=gen,
+                                    ma_url=cfg["ma_url"],
+                                    use_http=use_http,
+                                    user_tok=user_tok,
+                                    play_token=eff_play_token,
+                                    player_id=eff_player_id,
+                                    first_uri=resolved_uri,
+                                    candidates=extra_candidates,
+                                )
                         playback_res = {
                             "ok": True,
                             "status": "playing",
                             "player_id": eff_player_id,
                             "player_name": eff_player_name,
                             "uri": resolved_uri,
-                            "tracks_queued": len(queue_uris) if (use_http or hasattr(self.ma, "play_media_items")) else 1,
+                            "tracks_queued": 1,
+                            "preload_scheduled": preload_scheduled,
                         }
                     elif fallback_ma_next:
                         if use_http:
@@ -5686,6 +5672,80 @@ class WaveEngine:
             "lastfm_error": rec["lastfm_error"],
             "playback": playback_res,
         }
+
+    def _spawn_wave_preload(
+        self,
+        *,
+        prof_id: int,
+        gen: int,
+        ma_url: str,
+        use_http: bool,
+        user_tok: Optional[_SecretStr],
+        play_token: str,
+        player_id: str,
+        first_uri: str,
+        candidates: list[dict[str, Any]],
+    ) -> None:
+        def _is_current() -> bool:
+            with self._preload_lock:
+                return (not self._closed) and (self._preload_gen.get(prof_id) == gen)
+
+        def _worker() -> None:
+            try:
+                seen_uris: set[str] = {_normalize_ma_uri(first_uri)}
+                add_uris: list[str] = []
+                for extra in candidates:
+                    if len(add_uris) >= WAVE_QUEUE_PRELOAD_COUNT - 1 or not _is_current():
+                        return
+                    ex_uri = _clean_text(extra.get("uri") or "", 512)
+                    if ex_uri and not is_safe_ma_uri(ex_uri):
+                        ex_uri = ""
+                    if not ex_uri:
+                        ex_artist = _clean_text(extra.get("artist") or "")
+                        ex_track = _clean_text(extra.get("track") or "")
+                        if not (ex_artist or ex_track):
+                            continue
+                        try:
+                            if use_http:
+                                ex_found = self.ma.search_media(
+                                    ma_url,
+                                    play_token,
+                                    f"{ex_artist} {ex_track}".strip(),
+                                    media_type="track",
+                                    as_user=True,
+                                )
+                            else:
+                                ex_found = self.ma.search_track(ma_url, play_token, ex_artist, ex_track)
+                            if ex_found and is_safe_ma_uri(ex_found.get("uri") or ""):
+                                ex_uri = ex_found["uri"]
+                        except MusicAssistantError as exc:
+                            if exc.status in ("offline", "auth_required", "user_not_permitted"):
+                                return
+                            continue
+                    if not ex_uri:
+                        continue
+                    norm_u = _normalize_ma_uri(ex_uri)
+                    if norm_u in seen_uris:
+                        continue
+                    seen_uris.add(norm_u)
+                    add_uris.append(ex_uri)
+
+                if not add_uris or not _is_current():
+                    return
+                if use_http:
+                    self.ma.call_as_user(
+                        ma_url,
+                        user_tok,
+                        "player_queues/play_media",
+                        {"queue_id": player_id, "media": add_uris, "option": "add"},
+                    )
+                else:
+                    self.ma.play_media_items(ma_url, play_token, player_id, add_uris, option="add")
+            except Exception:
+                # Best-effort background preload: never crash caller or leak secrets.
+                pass
+
+        threading.Thread(target=_worker, name=f"wave-preload-{prof_id}-{gen}", daemon=True).start()
 
     def get_playback_queue(
         self,

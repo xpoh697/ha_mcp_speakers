@@ -2,3 +2,5 @@
 c0751473494d04ddd28fa271e4e170f5eb96cae33c773c7b5cc4b999b8cce64d  /out/quasar-bridge-0.8.2-id4-ma2-arm64
 1a241bef70fd253f5519e677173e170e6f41d6bf03d90bad3b8a53827fa52805  /out/quasar-bridge-0.8.2-id5-ma2-arm64
 10ad52981ad9bc83ca4b9057eefd7df3bf19bcf370d5a4dd61c8219667893eb7  /out/quasar-bridge-0.8.2-id5.patch
+7e7ac5b6a4788323147c4e3f539d82e9fd60688dd473df8ff8f3dce71fe0194b  /out/quasar-bridge-0.8.2-id6-ma2-arm64
+94a0a80d44121dd800af79c96c1820d2c99bcaa37aa97b89ea3f566080330390  /out/quasar-bridge-0.8.2-id6.patch

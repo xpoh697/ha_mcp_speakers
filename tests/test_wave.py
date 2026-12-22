@@ -2612,9 +2612,12 @@ def test_server_ma_play_tool_and_panel_endpoint(tmp_path, monkeypatch):
     base_cfg = {"mode": "hybrid", "llm_system_prompt": "Привет", "routing": {"rules": [], "classifier": {"prompt": ""}}, "assistant_tools": {"mcp_servers": [{"name": "home", "allowed_tools": ["ha_search"]}]}}
     c_ma = panel.apply_music_provider_to_config(base_cfg, "music_assistant", "pl_cab", "Кабинет")
     assert "ma_play" in c_ma["assistant_tools"]["mcp_servers"][0]["allowed_tools"]
+    assert "ma_control" in c_ma["assistant_tools"]["mcp_servers"][0]["allowed_tools"]
+    assert "ma_control" in c_ma["llm_system_prompt"]
     assert "ma_user_tokens" not in c_ma["llm_system_prompt"]
     c_ym = panel.apply_music_provider_to_config(c_ma, "yandex_music")
     assert "ma_play" not in c_ym["assistant_tools"]["mcp_servers"][0]["allowed_tools"]
+    assert "ma_control" not in c_ym["assistant_tools"]["mcp_servers"][0]["allowed_tools"]
 
     # POST /api/wave/play guarded by internal token
     tok_file = tmp_path / "internal-api.token"
@@ -3166,11 +3169,13 @@ def test_wave_control_and_playlist_mutations_with_user_token_isolation(tmp_path)
         def search_track(self, ma_url, token, artist, track):
             return {"uri": f"library://track/{abs(hash((artist, track))) % 10000}", "artist": artist, "track": track}
 
-        def play_media_items(self, ma_url, token, qid, uris):
-            self.played_batch = (qid, list(uris))
+        def play_media_items(self, ma_url, token, qid, uris, option="play"):
+            self.played_batch = (qid, list(uris), option)
+            if hasattr(self, "batch_event"):
+                self.batch_event.set()
 
         def play_media(self, ma_url, token, qid, uri):
-            self.played_batch = (qid, [uri])
+            self.played_single = (qid, uri)
 
         def play_queue_index(self, ma_url, token, qid, index):
             self.jumped_index = (qid, index)
@@ -3539,11 +3544,13 @@ def test_playback_queue_ma_live_window_local_fallback_and_http_endpoint(tmp_path
         def search_track(self, ma_url, token, artist, track):
             return {"uri": f"library://track/{abs(hash((artist, track))) % 10000}", "artist": artist, "track": track}
 
-        def play_media_items(self, ma_url, token, qid, uris):
-            self.played_batch = (qid, list(uris))
+        def play_media_items(self, ma_url, token, qid, uris, option="play"):
+            self.played_batch = (qid, list(uris), option)
+            if hasattr(self, "batch_event"):
+                self.batch_event.set()
 
         def play_media(self, ma_url, token, qid, uri):
-            self.played_batch = (qid, [uri])
+            self.played_single = (qid, uri)
 
         def play_queue_index(self, ma_url, token, qid, index):
             self.jumped_index = (qid, index)
@@ -3649,7 +3656,9 @@ def test_playback_queue_ma_live_window_local_fallback_and_http_endpoint(tmp_path
             srv.shutdown()
             srv.server_close()
 
-        # 5) start_or_next preloads a batch of wave tracks into MA's own queue!
+        # 5) start_or_next plays the chosen track immediately (1 URI) and preloads
+        # the remaining wave tracks asynchronously via option="add"!
+        ma.batch_event = threading.Event()
         monkeypatch.setattr(eng, "recommend_candidates", lambda *a, **kw: {
             "seed": "",
             "mood": "",
@@ -3662,7 +3671,13 @@ def test_playback_queue_ma_live_window_local_fallback_and_http_endpoint(tmp_path
             ],
         })
         st_res = eng.start_or_next("Виталий", player_id="ma_cab")
-        assert st_res["ok"] is True and st_res["playback"]["tracks_queued"] == 6
-        assert len(ma.played_batch[1]) == 6
+        assert st_res["ok"] is True and st_res["playback"]["tracks_queued"] == 1
+        assert st_res["playback"]["preload_scheduled"] is True
+        assert ma.played_single[0] == "ma_cab"
+        assert ma.batch_event.wait(timeout=3.0), "background wave preload did not run"
+        assert ma.played_batch[0] == "ma_cab"
+        assert ma.played_batch[2] == "add"
+        assert len(ma.played_batch[1]) == 5
+        assert ma.played_single[1] not in ma.played_batch[1]
     finally:
         eng.close()
