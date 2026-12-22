@@ -48,6 +48,7 @@ _RAW_BIO_KEYS = frozenset({
 ALLOWED_MUSIC_PROVIDERS = ("yandex_music", "music_assistant")
 WAVE_MCP_TOOLS = ("ma_play", "ma_control", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist")
 _MA_PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
+_HA_ENTITY_ID_RE = re.compile(r"^media_player\.[a-z0-9_]{1,120}$")
 MA_PROMPT_START = "# <<MA_BLOCK v1>>"
 MA_PROMPT_END = "# <<END_MA_BLOCK>>"
 MA_CLS_START = "[MA_ROUTE_v1]"
@@ -331,6 +332,8 @@ def _normalize_speaker_record(s):
     rec["music_provider"] = mp if mp in ALLOWED_MUSIC_PROVIDERS else "yandex_music"
     rec["ma_player_id"] = str(rec.get("ma_player_id") or "").strip()
     rec["ma_player_name"] = _sanitize_prompt_label(rec.get("ma_player_name") or "", 64)
+    ha_eid = str(rec.get("ha_entity_id") or "").strip().lower()
+    rec["ha_entity_id"] = ha_eid if _HA_ENTITY_ID_RE.fullmatch(ha_eid) else ""
     return rec
 
 
@@ -986,6 +989,7 @@ def get_speaker_state(speaker):
             "music_provider": speaker.get("music_provider", "yandex_music"),
             "ma_player_id": speaker.get("ma_player_id", ""),
             "ma_player_name": speaker.get("ma_player_name", ""),
+            "ha_entity_id": speaker.get("ha_entity_id", ""),
         }
 
     parts = out.split("===CONFIG===")
@@ -1033,6 +1037,7 @@ def get_speaker_state(speaker):
         "music_provider": music_provider,
         "ma_player_id": speaker.get("ma_player_id", ""),
         "ma_player_name": speaker.get("ma_player_name", ""),
+        "ha_entity_id": speaker.get("ha_entity_id", ""),
         "base_url": env.get("QUASAR_LLM_BASE_URL") or cfg.get("llm_base_url", ""),
         "model": env.get("QUASAR_LLM_MODEL") or cfg.get("llm_model", ""),
         "api": env.get("QUASAR_LLM_API") or cfg.get("llm_api", "chat_completions"),
@@ -1116,6 +1121,9 @@ def save_speaker_config(speaker, payload):
     if ma_player_id and not _MA_PLAYER_ID_RE.fullmatch(ma_player_id):
         return False, "Некорректный ma_player_id"
     ma_player_name = _sanitize_prompt_label(payload.get("ma_player_name", speaker.get("ma_player_name", "")), 64)
+    ha_entity_id = str(payload.get("ha_entity_id", speaker.get("ha_entity_id", "")) or "").strip().lower()
+    if ha_entity_id and not _HA_ENTITY_ID_RE.fullmatch(ha_entity_id):
+        return False, "Некорректный ha_entity_id"
 
     if triggers:
         cfg["llm_strip_prefixes"] = triggers
@@ -1181,6 +1189,7 @@ def save_speaker_config(speaker, payload):
         "music_provider": music_provider,
         "ma_player_id": ma_player_id,
         "ma_player_name": ma_player_name,
+        "ha_entity_id": ha_entity_id,
     })
     save_custom_model(base_url, model, payload.get("provider_id"))
     return True, out.strip() or "Сохранено и перезапущено"
@@ -1402,6 +1411,12 @@ HTML_PAGE = """<!doctype html>
             <label>Плеер Music Assistant</label>
             <select id="fMaPlayer">
               <option value="">(Авто / не выбран)</option>
+            </select>
+          </div>
+          <div>
+            <label>Сущность HA (media_player)</label>
+            <select id="fHaEntity">
+              <option value="">(Авто)</option>
             </select>
           </div>
         </div>
@@ -1656,6 +1671,34 @@ async function loadMaPlayersForEditor(selectedId) {
   sel.value = selectedId || '';
 }
 
+let haMediaPlayersList = [];
+async function loadHaEntitiesForEditor(selectedId) {
+  const sel = document.getElementById('fHaEntity');
+  if (!sel) return;
+  try {
+    if (!haMediaPlayersList.length) {
+      const res = await api('/api/ha/media_players');
+      haMediaPlayersList = res.entities || [];
+    }
+  } catch (_) {}
+  const esc = s => String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const opts = ['<option value="">(Авто)</option>'];
+  const seen = new Set(['']);
+  for (const e of haMediaPlayersList) {
+    const eid = String(e.entity_id || '').trim().toLowerCase();
+    if (!eid || seen.has(eid)) continue;
+    seen.add(eid);
+    const label = e.name ? `${e.name} (${eid})` : eid;
+    opts.push(`<option value="${esc(eid)}">${esc(label)}</option>`);
+  }
+  const cur = String(selectedId || '').trim().toLowerCase();
+  if (cur && !seen.has(cur)) {
+    opts.push(`<option value="${esc(cur)}">${esc(cur)}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = cur;
+}
+
 function toast(msg, ok=true) {
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -1790,6 +1833,7 @@ async function selectSpeaker(id) {
     document.getElementById('fMusicProvider').value = st.music_provider || s.music_provider || 'yandex_music';
     currentBridgeInfo = {bridge_version: st.bridge_version || '', identity_capable: !!st.identity_capable};
     await loadMaPlayersForEditor(st.ma_player_id || s.ma_player_id || '');
+    await loadHaEntitiesForEditor(st.ha_entity_id || s.ha_entity_id || '');
     updateMusicProviderHint();
     document.getElementById('fPrompt').value = st.system_prompt || '';
     document.getElementById('fListenAfter').checked = !!st.listen_after_reply;
@@ -1826,6 +1870,7 @@ async function saveConfig() {
       music_provider: document.getElementById('fMusicProvider').value,
       ma_player_id: maSel.value || '',
       ma_player_name: (maOpt && maOpt.getAttribute('data-name')) || '',
+      ha_entity_id: (document.getElementById('fHaEntity') ? document.getElementById('fHaEntity').value : '') || '',
       base_url: document.getElementById('fBaseUrl').value,
       model: document.getElementById('fModel').value,
       api_key: document.getElementById('fApiKey').value,
@@ -3293,6 +3338,26 @@ class Handler(BaseHTTPRequestHandler):
             lim = min(50, max(1, int(raw_lim) if raw_lim.isdigit() else 25))
             allow_recs = (qs.get("recs") or ["1"])[0] != "0"
             return self._json(200, eng.get_playback_queue(profile=profile, player_id=player_id, limit=lim, allow_external_recs=allow_recs))
+        if path == "/api/ha/media_players":
+            tok = (os.environ.get("SUPERVISOR_TOKEN") or os.environ.get("HA_TOKEN") or "").strip()
+            ha_url = (os.environ.get("HA_URL") or "http://supervisor/core").rstrip("/")
+            if not tok:
+                return self._json(200, {"ok": True, "entities": []})
+            try:
+                req = urllib.request.Request(f"{ha_url}/api/states", headers={"Authorization": f"Bearer {tok}"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    states = json.loads(resp.read().decode("utf-8"))
+                ents = []
+                for s_obj in (states if isinstance(states, list) else []):
+                    eid = str((s_obj or {}).get("entity_id") or "").strip().lower()
+                    if not eid.startswith("media_player."):
+                        continue
+                    fname = str(((s_obj or {}).get("attributes") or {}).get("friendly_name") or "").strip()
+                    ents.append({"entity_id": eid, "name": fname})
+                ents.sort(key=lambda x: (0 if "yandex_station" in x["entity_id"] else 1, x["name"].lower(), x["entity_id"]))
+                return self._json(200, {"ok": True, "entities": ents})
+            except Exception:
+                return self._json(200, {"ok": True, "entities": []})
         if path == "/api/wave/identity_status":
             imap_count = 0
             try:
@@ -3675,7 +3740,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(500, {"error": "Внутренняя ошибка идентификации"})
             return self._json(404, {"error": "Not found"})
 
-        if path.startswith("/api/wave/"):
+        if path.startswith("/api/wave/") or path == "/api/ha/media_players":
             if not _is_allowed_host(self.headers.get("Host")):
                 return self._json(421, {"error": "Misdirected Request"})
             if not _WAVE_SEMAPHORE.acquire(timeout=2.0):
@@ -3733,7 +3798,7 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"[identity POST err] {path}: {type(exc).__name__}", flush=True)
                 return self._json(500, {"error": "Внутренняя ошибка идентификации"})
             return self._json(404, {"error": "Not found"})
-        if path.startswith("/api/wave/"):
+        if path.startswith("/api/wave/") or path == "/api/ha/media_players":
             if not _is_allowed_host(self.headers.get("Host")):
                 return self._json(421, {"error": "Misdirected Request"})
             if not _WAVE_SEMAPHORE.acquire(timeout=2.0):
@@ -3814,7 +3879,7 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"[identity DELETE err] {path}: {type(exc).__name__}", flush=True)
                 return self._json(500, {"error": "Внутренняя ошибка идентификации"})
             return self._json(404, {"error": "Not found"})
-        if path.startswith("/api/wave/"):
+        if path.startswith("/api/wave/") or path == "/api/ha/media_players":
             if not _is_allowed_host(self.headers.get("Host")):
                 return self._json(421, {"error": "Misdirected Request"})
             if not _WAVE_SEMAPHORE.acquire(timeout=2.0):
