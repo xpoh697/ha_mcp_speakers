@@ -1,5 +1,5 @@
 name: "HA MCP for Speakers"
-version: "1.6.6"
+version: "1.6.7"
 slug: "ha_mcp_speakers"
 description: "Безопасный MCP-прокси и веб-панель управления для Яндекс Станций (quasar-bridge)."
 arch:

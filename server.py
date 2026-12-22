@@ -1027,6 +1027,17 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
                     state = str(p.get("playback_state") or p.get("state") or "").strip().lower()
                     break
         active = state in ("playing", "paused")
+        safe_artist = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(matched_cur.get("artist"), 80)) if matched_cur else ""
+        safe_track = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(matched_cur.get("track"), 100)) if matched_cur else ""
+        if active and (safe_artist or safe_track):
+            label = f"{safe_artist} — {safe_track}" if (safe_artist and safe_track) else (safe_track or safe_artist)
+            speech = f"Сейчас играет: {label}." if state == "playing" else f"На паузе: {label}."
+        elif state == "playing":
+            speech = "Сейчас играет музыка в Music Assistant."
+        elif state == "paused":
+            speech = "Воспроизведение на паузе."
+        else:
+            speech = "Сейчас ничего не играет."
         return code, {
             "ok": bool(res.get("ok", code == 200)),
             "active": active,
@@ -1037,6 +1048,7 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
                 "track": matched_cur.get("track", ""),
                 "track_kind": matched_cur.get("track_kind", ""),
             } if matched_cur else None,
+            "speech": speech,
             "identity_forwarded": bool(req_ctx.forwarded),
         }
 
