@@ -46,7 +46,7 @@ LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
 LISTENBRAINZ_SIMILAR_ALGO = (
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
-HTTP_USER_AGENT = "ha_mcp_speakers/1.6.0 (https://github.com/xpoh1980/ha_mcp_speakers)"
+HTTP_USER_AGENT = "ha_mcp_speakers/1.6.1 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
 LIVE_PROBE_COALESCE_SECONDS = 2.0

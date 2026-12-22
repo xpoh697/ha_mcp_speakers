@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -35,6 +36,16 @@ ALLOWED_MUSIC_FASTPATH_ACTIONS = {
     "playlist_add",
     "playlist_remove",
 }
+ALLOWED_MCP_CONTROL_ACTIONS = (
+    "next",
+    "prev",
+    "pause",
+    "resume",
+    "stop",
+    "volume_up",
+    "volume_down",
+    "volume_set",
+)
 ALLOWED_FASTPATH_CONTROL_ACTIONS = {
     "pause",
     "resume",
@@ -758,6 +769,35 @@ def tool_ma_play(args, req_ctx=None):
     return {**res, "success": bool(res.get("ok")), "identity_forwarded": bool(req_ctx and req_ctx.forwarded)}
 
 
+def tool_ma_control(args, req_ctx=None):
+    action = _wave_clean_str(args.get("action"), 20).lower()
+    if action not in ALLOWED_MCP_CONTROL_ACTIONS:
+        return {"success": False, "error": "action must be one of: " + ", ".join(ALLOWED_MCP_CONTROL_ACTIONS)}
+    profile = _enforce_fixed_profile(args, req_ctx)
+    player_id, player_name = _resolve_wave_player_target(args, req_ctx)
+    payload = {
+        "profile": profile,
+        "action": action,
+        "player_id": player_id,
+        "player_name": player_name,
+        "request_id": (req_ctx.nonce if req_ctx and req_ctx.nonce else uuid.uuid4().hex),
+    }
+    raw_val = args.get("value")
+    if action == "volume_set":
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(raw_val):
+            return {"success": False, "error": "value for volume_set must be a finite number from 0 to 100"}
+        vol = int(round(raw_val))
+        if vol < 0 or vol > 100:
+            return {"success": False, "error": "value for volume_set must be between 0 and 100"}
+        payload["value"] = vol
+    elif raw_val is not None:
+        return {"success": False, "error": "value is only allowed for volume_set"}
+    res = _wave_panel_request("POST", "/api/wave/control", body=payload, timeout=10)
+    if res.get("success") is False:
+        return res
+    return {**res, "success": bool(res.get("ok")), "identity_forwarded": bool(req_ctx and req_ctx.forwarded)}
+
+
 def tool_wave_play_playlist(args, req_ctx=None):
     profile, err = _enforce_playlist_profile(args, req_ctx)
     if err:
@@ -789,10 +829,11 @@ TOOLS_DEF = [
     {"name": "wave_feedback", "description": "Record like/dislike/skip feedback for currently playing Music Assistant track for the speaking user", "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["like", "dislike", "skip"]}, "track": {"type": "string"}, "artist": {"type": "string"}}, "required": ["action"]}},
     {"name": "wave_playlists", "description": "List playlists for the speaking user (and optionally Music Assistant library playlists)", "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}, "include_ma": {"type": "boolean"}}}},
     {"name": "ma_play", "description": "Play any music (track, artist, album, playlist, radio) on Music Assistant attributed to the speaking user (do not pass or guess profile)", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "media_type": {"type": "string", "enum": ["auto", "track", "artist", "album", "playlist", "radio"]}, "uri": {"type": "string"}, "radio_mode": {"type": "boolean"}}}},
+    {"name": "ma_control", "description": "Control active Music Assistant playback on the speaking user's speaker (next, prev, pause, resume, stop, volume_up, volume_down, volume_set)", "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["next", "prev", "pause", "resume", "stop", "volume_up", "volume_down", "volume_set"]}, "value": {"type": "number"}}, "required": ["action"]}},
     {"name": "wave_play_playlist", "description": "Play a playlist by name, playlist_id, or Music Assistant URI on Music Assistant for the speaking user", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "playlist_id": {"type": "string"}, "uri": {"type": "string"}, "profile": {"type": "string"}}}},
 ]
 
-WAVE_TOOLS = {"ma_play", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist"}
+WAVE_TOOLS = {"ma_play", "ma_control", "wave_status", "wave_start", "wave_feedback", "wave_playlists", "wave_play_playlist"}
 
 HANDLERS = {
     "ha_get_skill_guide": tool_get_skill_guide,
@@ -801,6 +842,7 @@ HANDLERS = {
     "ha_get_state": tool_get_state,
     "ha_call_service": tool_call_service,
     "ma_play": tool_ma_play,
+    "ma_control": tool_ma_control,
     "wave_status": tool_wave_status,
     "wave_start": tool_wave_start,
     "wave_feedback": tool_wave_feedback,
@@ -949,11 +991,13 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
         qs = urllib.parse.urlencode({"profile": profile, "player_id": player_id, "probe": "1"})
         code, res = _wave_panel_fastpath_request("GET", f"/api/wave/status?{qs}", timeout=4)
         cur = res.get("current_track") or {}
-        state = str(cur.get("playback_state") or cur.get("state") or "")
+        cur_pid = str(cur.get("player_id") or "").strip() if isinstance(cur, dict) else ""
+        matched_cur = cur if (isinstance(cur, dict) and cur and cur_pid == player_id) else None
+        state = str((matched_cur or {}).get("playback_state") or (matched_cur or {}).get("state") or "").strip().lower()
         if not state:
             for p in (res.get("players") or []):
-                if isinstance(p, dict) and p.get("player_id") == player_id:
-                    state = str(p.get("playback_state") or p.get("state") or "")
+                if isinstance(p, dict) and str(p.get("player_id") or "").strip() == player_id:
+                    state = str(p.get("playback_state") or p.get("state") or "").strip().lower()
                     break
         active = state in ("playing", "paused")
         return code, {
@@ -962,10 +1006,10 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
             "playback_state": state or "idle",
             "ma_status": res.get("ma_status", ""),
             "current_track": {
-                "artist": cur.get("artist", ""),
-                "track": cur.get("track", ""),
-                "track_kind": cur.get("track_kind", ""),
-            } if cur else None,
+                "artist": matched_cur.get("artist", ""),
+                "track": matched_cur.get("track", ""),
+                "track_kind": matched_cur.get("track_kind", ""),
+            } if matched_cur else None,
             "identity_forwarded": bool(req_ctx.forwarded),
         }
 

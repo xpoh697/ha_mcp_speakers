@@ -3309,7 +3309,7 @@ def test_server_music_fastpath_hmac_canary_and_auth_split(tmp_path, monkeypatch)
         if path == "/api/wave/playlist_remove":
             return 200, {"ok": True, "playlist_name": body["playlist_name"], "removed_local": 1}
         if path.startswith("/api/wave/status"):
-            return 200, {"ok": True, "current_track": {"artist": "A", "track": "T", "playback_state": "playing"}, "players": []}
+            return 200, {"ok": True, "current_track": {"player_id": "ma_cab", "artist": "A", "track": "T", "playback_state": "playing"}, "players": []}
         return 404, {"ok": False, "error": "not_found"}
 
     monkeypatch.setattr(server, "_wave_panel_fastpath_request", fake_panel)
@@ -3383,6 +3383,95 @@ def test_server_music_fastpath_hmac_canary_and_auth_split(tmp_path, monkeypatch)
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_music_status_player_isolation_and_ma_control_mcp_tool(tmp_path, monkeypatch):
+    speakers_file = tmp_path / "speakers.json"
+    speakers_file.write_text(json.dumps({
+        "speakers": [
+            {"id": "mini3-cabinet", "music_provider": "music_assistant", "ma_player_id": "ma_cab", "ma_player_name": "Cabinet"},
+        ]
+    }), encoding="utf-8")
+    monkeypatch.setattr(server, "SPEAKERS_PATH", str(speakers_file))
+
+    captured = []
+    status_payload = {
+        "ok": True,
+        "current_track": {"player_id": "ma_other", "artist": "Other", "track": "Song", "playback_state": "playing"},
+        "players": [
+            {"player_id": "ma_cab", "playback_state": "idle", "state": "idle"},
+            {"player_id": "ma_other", "playback_state": "playing", "state": "playing"},
+        ],
+    }
+
+    def fake_fastpath(method, path, body=None, timeout=10):
+        return 200, status_payload
+
+    def fake_panel(method, path, body=None, timeout=10):
+        captured.append((method, path, body))
+        return {"ok": True, "action": body["action"], "value": body.get("value")}
+
+    monkeypatch.setattr(server, "_wave_panel_fastpath_request", fake_fastpath)
+    monkeypatch.setattr(server, "_wave_panel_request", fake_panel)
+
+    sp = {"id": "mini3-cabinet", "music_provider": "music_assistant", "ma_player_id": "ma_cab", "ma_player_name": "Cabinet"}
+    req_ctx = server.IdentityContext(
+        speaker_id="mini3-cabinet",
+        profile="Виталий",
+        forwarded=True,
+        nonce="0123456789abcdef0123456789abcdef",
+    )
+
+    # 1) Other speaker playing MUST NOT report ma_cab as active or leak other speaker's track!
+    code, st_idle = server._handle_music_fastpath("status", {}, req_ctx, sp)
+    assert code == 200 and st_idle["active"] is False and st_idle["playback_state"] == "idle"
+    assert st_idle["current_track"] is None
+
+    # 2) ma_cab playing MUST report active=True with track metadata.
+    status_payload["current_track"] = {"player_id": "ma_cab", "artist": "Кино", "track": "Перемен", "playback_state": "playing"}
+    status_payload["players"][0]["playback_state"] = "playing"
+    status_payload["players"][0]["state"] = "playing"
+    code, st_play = server._handle_music_fastpath("status", {}, req_ctx, sp)
+    assert code == 200 and st_play["active"] is True and st_play["playback_state"] == "playing"
+    assert st_play["current_track"]["track"] == "Перемен"
+
+    # 3) ma_control MUST be registered in TOOLS_DEF, WAVE_TOOLS, and HANDLERS.
+    tool_names = {t["name"] for t in server.TOOLS_DEF}
+    assert "ma_control" in tool_names
+    assert "ma_control" in server.WAVE_TOOLS
+    assert server.HANDLERS["ma_control"] is server.tool_ma_control
+
+    # 4) Validation: bad action, bad volume_set, unexpected value on next.
+    for bad_args in (
+        {"action": "explode"},
+        {"action": "volume_set"},
+        {"action": "volume_set", "value": -1},
+        {"action": "volume_set", "value": 101},
+        {"action": "volume_set", "value": True},
+        {"action": "volume_set", "value": float("nan")},
+        {"action": "volume_set", "value": float("inf")},
+        {"action": "next", "value": 50},
+    ):
+        res_bad = server.tool_ma_control(bad_args, req_ctx)
+        assert res_bad["success"] is False, f"expected rejection for {bad_args}"
+    assert not captured
+
+    # 5) Anti-spoofing: ignores LLM-supplied profile/player_id when speaker is verified.
+    res_next = server.tool_ma_control({"action": "next", "profile": "Татьяна", "player_id": "ma_evil"}, req_ctx)
+    assert res_next["success"] is True and res_next["identity_forwarded"] is True
+    assert captured[-1] == (
+        "POST",
+        "/api/wave/control",
+        {
+            "profile": "Виталий",
+            "action": "next",
+            "player_id": "ma_cab",
+            "player_name": "Cabinet",
+            "request_id": req_ctx.nonce,
+        },
+    )
+    res_vol = server.tool_ma_control({"action": "volume_set", "value": 42}, req_ctx)
+    assert res_vol["success"] is True and captured[-1][2]["value"] == 42
 
 
 def test_playback_queue_ma_live_window_local_fallback_and_http_endpoint(tmp_path, monkeypatch):
