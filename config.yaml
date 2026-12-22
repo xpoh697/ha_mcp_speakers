@@ -1,5 +1,5 @@
 name: "HA MCP for Speakers"
-version: "1.4.1"
+version: "1.5.0"
 slug: "ha_mcp_speakers"
 description: "Безопасный MCP-прокси и веб-панель управления для Яндекс Станций (quasar-bridge)."
 arch:
@@ -49,6 +49,8 @@ options:
   ma_sync_interval_seconds: 300
   identity_forwarding_enabled: true
   allow_cross_profile: false
+  music_fastpath_enabled: true
+  music_fastpath_speakers: []
 schema:
   ha_url: str
   ha_token: str?
@@ -63,3 +65,6 @@ schema:
   ma_sync_interval_seconds: int(0,3600)?
   identity_forwarding_enabled: bool?
   allow_cross_profile: bool?
+  music_fastpath_enabled: bool?
+  music_fastpath_speakers:
+    - str?

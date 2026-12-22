@@ -3073,3 +3073,298 @@ def test_identity_security_hardening_ssh_symlinks_concurrency_and_audit(tmp_path
     assert "else rm -f \"$BASE/user_identity.json\"; fi;" in sc
     assert sc.index("rollback(){") < sc.index("mv -f \"$UI_TMP\"")
     assert "grep -Eq" in sc
+
+
+def test_wave_control_and_playlist_mutations_with_user_token_isolation(tmp_path):
+    class _FakeControlMA:
+        def __init__(self, fail_user_403=False):
+            self.calls = []
+            self.fail_user_403 = fail_user_403
+            self.playlists = [
+                {"id": "ma:77", "origin": "ma", "name": "Утро", "uri": "library://playlist/77", "provider": "library", "owner": "u"},
+            ]
+            self.pl_tracks = [
+                {"uri": "library://track/10", "name": "Song A", "artists": [{"name": "Band A"}], "position": 0},
+            ]
+
+        def get_players(self, ma_url, token):
+            return [{"player_id": "ma_cab", "name": "Cabinet", "available": True, "enabled": True, "state": "playing", "playback_state": "playing", "volume_level": 40}]
+
+        def get_player_queues(self, ma_url, token):
+            return [{
+                "queue_id": "ma_cab",
+                "state": "playing",
+                "current_item": {
+                    "media_item": {
+                        "name": "Song A",
+                        "uri": "library://track/10",
+                        "media_type": "track",
+                        "artists": [{"name": "Band A"}],
+                    }
+                },
+            }]
+
+        def call_as_user(self, ma_url, tok, cmd, args=None):
+            if self.fail_user_403:
+                raise we.MusicAssistantError("user_not_permitted", "denied")
+            self.calls.append(("user", cmd, args))
+            return {}
+
+        def pause_playback(self, ma_url, token, pid):
+            self.calls.append(("shared", "pause", pid))
+
+        def resume_playback(self, ma_url, token, pid):
+            self.calls.append(("shared", "resume", pid))
+
+        def stop_playback(self, ma_url, token, pid):
+            self.calls.append(("shared", "stop", pid))
+
+        def next_track(self, ma_url, token, qid):
+            self.calls.append(("shared", "next", qid))
+
+        def prev_track(self, ma_url, token, qid):
+            self.calls.append(("shared", "prev", qid))
+
+        def seek_queue(self, ma_url, token, qid, pos):
+            self.calls.append(("shared", "seek", qid, pos))
+
+        def volume_up(self, ma_url, token, pid, as_user=False):
+            if as_user and self.fail_user_403:
+                raise we.MusicAssistantError("user_not_permitted", "denied")
+            self.calls.append(("user" if as_user else "shared", "volume_up", pid))
+
+        def volume_down(self, ma_url, token, pid, as_user=False):
+            self.calls.append(("user" if as_user else "shared", "volume_down", pid))
+
+        def volume_set(self, ma_url, token, pid, level, as_user=False):
+            if as_user and self.fail_user_403:
+                raise we.MusicAssistantError("user_not_permitted", "denied")
+            self.calls.append(("user" if as_user else "shared", "volume_set", pid, level))
+
+        def get_playlists(self, ma_url, token, limit=100, as_user=False):
+            if as_user and self.fail_user_403:
+                raise we.MusicAssistantError("user_not_permitted", "denied")
+            return list(self.playlists)
+
+        def add_playlist_tracks(self, ma_url, token, db_pid, uris, as_user=False):
+            if as_user and self.fail_user_403:
+                raise we.MusicAssistantError("user_not_permitted", "denied")
+            self.calls.append(("user" if as_user else "shared", "add_pl", db_pid, uris))
+
+        def get_playlist_tracks(self, ma_url, token, db_pid, as_user=False):
+            return list(self.pl_tracks)
+
+        def remove_playlist_tracks(self, ma_url, token, db_pid, positions, as_user=False):
+            self.calls.append(("user" if as_user else "shared", "rem_pl", db_pid, positions))
+
+        def status_snapshot(self):
+            return {"status": "connected", "error": "", "circuit_open": False}
+
+        def close(self):
+            pass
+
+    ma_url = "http://192.168.100.5:8095"
+    ma = _FakeControlMA()
+    eng = _make_engine(tmp_path, options={"ma_url": ma_url, "ma_token": "shared_tok_123456"}, ma=ma)
+    eng.ma_user_tokens_path = str(tmp_path / "ma_user_tokens.json")
+    try:
+        eng.update_ma_user_tokens({"Виталий": "user_tok_vitaly_12345"}, ma_url)
+
+        # Transport uses shared device token; volume uses user token when configured.
+        r_pause = eng.control_playback("Виталий", "pause", player_id="ma_cab", request_id="c1")
+        assert r_pause["ok"] is True and r_pause["token_scope"] == "shared_device"
+        assert r_pause["playback_state"] == "paused"
+
+        r_vol = eng.control_playback("Виталий", "volume_set", value=55, player_id="ma_cab", request_id="c2")
+        assert r_vol["ok"] is True and r_vol["token_scope"] == "user" and r_vol["value"] == 55
+        assert ("user", "volume_set", "ma_cab", 55) in ma.calls
+
+        # Bounds validation
+        with pytest.raises(ValueError):
+            eng.control_playback("Виталий", "volume_set", value=120, player_id="ma_cab")
+        with pytest.raises(ValueError):
+            eng.control_playback("Виталий", "volume_set", value=-1, player_id="ma_cab")
+        with pytest.raises(ValueError):
+            eng.control_playback("Виталий", "seek", value=-5, player_id="ma_cab")
+
+        # User 403 must NOT silently fall back to shared token.
+        ma.fail_user_403 = True
+        r_denied = eng.control_playback("Виталий", "volume_set", value=30, player_id="ma_cab", request_id="c3")
+        assert r_denied["ok"] is False and r_denied["status"] == "user_not_permitted"
+        assert ("shared", "volume_set", "ma_cab", 30) not in ma.calls
+        ma.fail_user_403 = False
+
+        # Never silently auto-create missing playlist.
+        r_missing = eng.add_track_to_playlist("Виталий", "Несуществующий", player_id="ma_cab", request_id="pa1")
+        assert r_missing["ok"] is False and r_missing["status"] == "playlist_not_found"
+        assert eng.list_playlists("Виталий") == []
+
+        # Local + MA playlist add & dedup & remove.
+        pl = eng.create_playlist("Виталий", "Утро")
+        r_add = eng.add_track_to_playlist("Виталий", "Утро", player_id="ma_cab", request_id="pa2")
+        assert r_add["ok"] is True and r_add["local_added"] is True and r_add["ma_sync"] == "synced"
+        r_dup = eng.add_track_to_playlist("Виталий", "Утро", player_id="ma_cab", request_id="pa3")
+        assert r_dup["ok"] is True and r_dup["local_added"] is False
+
+        # Path traversal in playlist name rejected.
+        with pytest.raises(ValueError):
+            eng.add_track_to_playlist("Виталий", "../hack", player_id="ma_cab")
+
+        # Partial sync reported when MA rejects user token on add.
+        ma.fail_user_403 = True
+        pl2 = eng.create_playlist("Виталий", "Вечер")
+        ma.playlists.append({"id": "ma:88", "origin": "ma", "name": "Вечер", "uri": "library://playlist/88", "provider": "library", "owner": "u"})
+        r_part = eng.add_track_to_playlist("Виталий", "Вечер", player_id="ma_cab", request_id="pa4")
+        assert r_part["ok"] is True and r_part["local_added"] is True and r_part["ma_sync"] == "user_not_permitted"
+        ma.fail_user_403 = False
+
+        # Cross-profile isolation: Таня cannot remove from Виталий's playlist.
+        r_cross = eng.remove_track_from_playlist("Таня", "Вечер", player_id="ma_cab", request_id="pr_cross")
+        assert r_cross["ok"] is False and r_cross["status"] == "playlist_not_found"
+        assert len(eng.get_playlist_items(pl2["id"])["items"]) == 1
+
+        # Owner removes from own playlist (local + MA).
+        r_rem = eng.remove_track_from_playlist("Виталий", "Утро", player_id="ma_cab", request_id="pr1")
+        assert r_rem["ok"] is True and r_rem["removed_local"] == 1 and r_rem["removed_ma"] == 1
+        assert len(eng.get_playlist_items(pl["id"])["items"]) == 0
+
+        # Edge cases: volume_set(0), seek(0), nan/inf/bool rejected.
+        r_v0 = eng.control_playback("Виталий", "volume_set", value=0, player_id="ma_cab", request_id="v0")
+        assert r_v0["ok"] is True and r_v0["value"] == 0
+        r_s0 = eng.control_playback("Виталий", "seek", value=0, player_id="ma_cab", request_id="s0")
+        assert r_s0["ok"] is True and r_s0["value"] == 0
+        for bad_v in (float("nan"), float("inf"), float("-inf"), True, False, 10.5):
+            with pytest.raises(ValueError):
+                eng.control_playback("Виталий", "volume_set", value=bad_v, player_id="ma_cab")
+            with pytest.raises(ValueError):
+                eng.control_playback("Виталий", "seek", value=bad_v, player_id="ma_cab")
+
+        # Descending removal order in MA prevents index shifting.
+        ma.pl_tracks = [
+            {"uri": "library://track/1", "name": "T1", "artists": [{"name": "A1"}], "position": 3},
+            {"uri": "library://track/1", "name": "T1", "artists": [{"name": "A1"}], "position": 7},
+            {"uri": "library://track/1", "name": "T1", "artists": [{"name": "A1"}], "position": 11},
+        ]
+        r_desc = eng.remove_track_from_playlist("Виталий", "Утро", artist="A1", track="T1", uri="library://track/1", player_id="ma_cab", request_id="pr_desc")
+        assert r_desc["ok"] is True and r_desc["removed_ma"] == 3
+        assert ("user", "rem_pl", "77", [11, 7, 3]) in ma.calls
+
+        # MA-only playlist without URI fails cleanly with status='uri_required' (never fake ok=True).
+        ma.playlists.append({"id": "ma:99", "origin": "ma", "name": "ТолькоMA", "uri": "library://playlist/99", "provider": "library", "owner": "u"})
+        r_nouri = eng.add_track_to_playlist("Виталий", "ТолькоMA", artist="NoUriBand", track="NoUriTrack", uri="", player_id="ma_cab", request_id="pa_nouri")
+        assert r_nouri["ok"] is False and r_nouri["status"] == "uri_required"
+    finally:
+        eng.close()
+
+
+def test_server_music_fastpath_hmac_canary_and_auth_split(tmp_path, monkeypatch):
+    import time as _t
+
+    key_file = tmp_path / "hmac.key"
+    secret = "ab" * 32
+    key_file.write_text(secret + "\n", encoding="utf-8")
+    map_file = tmp_path / "identity_map.json"
+    map_file.write_text(json.dumps({"u_vitaly": "Виталий"}), encoding="utf-8")
+    speakers_file = tmp_path / "speakers.json"
+    speakers_file.write_text(json.dumps({
+        "speakers": [
+            {"id": "mini3-cabinet", "music_provider": "music_assistant", "ma_player_id": "ma_cab", "ma_player_name": "Cabinet"},
+            {"id": "midi-livingroom", "music_provider": "yandex_music", "ma_player_id": "ma_liv"},
+        ]
+    }), encoding="utf-8")
+    monkeypatch.setattr(server, "IDENTITY_HMAC_KEY_PATH", str(key_file))
+    monkeypatch.setattr(server, "IDENTITY_MAP_PATH", str(map_file))
+    monkeypatch.setattr(server, "SPEAKERS_PATH", str(speakers_file))
+    monkeypatch.setattr(server, "MUSIC_FASTPATH_ENABLED", True)
+    monkeypatch.setattr(server, "MUSIC_FASTPATH_SPEAKERS", {"mini3-cabinet"})
+    monkeypatch.setattr(server, "IDENTITY_FORWARDING_ENABLED", True)
+    server._nonce_cache.clear()
+    server._music_rate_buckets.clear()
+
+    seen_calls = []
+
+    def fake_panel(method, path, body=None, timeout=10):
+        seen_calls.append((method, path, body))
+        if path == "/api/wave/play":
+            return 200, {"ok": True, "item": {"artist": "Кино", "name": "Кукушка"}, "profile": body["profile"]}
+        if path == "/api/wave/control":
+            return 200, {"ok": True, "action": body["action"], "value": body.get("value")}
+        if path == "/api/wave/playlist_add":
+            return 200, {"ok": True, "playlist_name": body["playlist_name"], "local_added": True}
+        if path == "/api/wave/playlist_remove":
+            return 200, {"ok": True, "playlist_name": body["playlist_name"], "removed_local": 1}
+        if path.startswith("/api/wave/status"):
+            return 200, {"ok": True, "current_track": {"artist": "A", "track": "T", "playback_state": "playing"}, "players": []}
+        return 404, {"ok": False, "error": "not_found"}
+
+    monkeypatch.setattr(server, "_wave_panel_fastpath_request", fake_panel)
+
+    srv = server.BoundedHTTPServer(("127.0.0.1", 0), server.MCPHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    def post_signed(path, payload, speaker_id="mini3-cabinet", user_id="", user_type="", user_tag="", conf="", nonce=None, raw_override=None, include_headers=True):
+        raw = raw_override if raw_override is not None else json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if include_headers:
+            ts = str(int(_t.time()))
+            nc = nonce or ("a" * 16 + str(int(_t.time_ns()))[-16:])
+            sig = server.compute_identity_signature(secret, "POST", path, ts, nc, speaker_id, user_id, user_type, user_tag, conf, raw)
+            if speaker_id:
+                headers["X-Quasar-Speaker-Id"] = speaker_id
+            if user_id:
+                headers["X-Quasar-User-Id"] = user_id
+            if user_type:
+                headers["X-Quasar-User-Type"] = user_type
+            if user_tag:
+                headers["X-Quasar-User-Tag"] = user_tag
+            if conf:
+                headers["X-Quasar-User-Confidence"] = conf
+            headers["X-Quasar-Identity-Ts"] = ts
+            headers["X-Quasar-Identity-Nonce"] = nc
+            headers["X-Quasar-Identity-Sig"] = sig
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=raw, method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        # 1) Unsigned request MUST be rejected 401 (no anonymous fallback on /music/v1/*).
+        code, _ = post_signed("/music/v1/play", {"query": "кино"}, include_headers=False)
+        assert code == 401
+
+        # 2) Non-canary Yandex Music speaker MUST be rejected 403 even with valid HMAC.
+        code, body = post_signed("/music/v1/play", {"query": "кино"}, speaker_id="midi-livingroom")
+        assert code == 403 and body["error"] == "speaker_not_allowed"
+
+        # 3) Anti-spoofing: body profile/player_id ignored; unmapped voice falls back strictly to "Дом".
+        code, body = post_signed("/music/v1/play", {"query": "кино", "profile": "Виталий", "player_id": "evil_player"})
+        assert code == 200 and body["ok"] is True and body["identity_forwarded"] is False
+        assert seen_calls[-1][2]["profile"] == "Дом"
+        assert seen_calls[-1][2]["player_id"] == "ma_cab"
+
+        # 4) Verified voice routes to mapped profile "Виталий".
+        code, body = post_signed("/music/v1/playlist_add", {"playlist_name": "Утро"}, user_id="u_vitaly", user_type="owner", user_tag="0123456789ab", conf="high")
+        assert code == 200 and body["identity_forwarded"] is True
+        assert seen_calls[-1][2]["profile"] == "Виталий"
+
+        # 5) playlist_remove fails closed (403) without verified speaker identity.
+        code, body = post_signed("/music/v1/playlist_remove", {"playlist_name": "Утро"})
+        assert code == 403 and body["status"] == "identity_required"
+        code, body = post_signed("/music/v1/playlist_remove", {"playlist_name": "Утро"}, user_id="u_vitaly", user_type="owner", user_tag="0123456789ab", conf="high")
+        assert code == 200 and body["ok"] is True
+
+        # 6) Strict duplicate JSON key rejection.
+        code, _ = post_signed("/music/v1/control", None, raw_override=b'{"action":"pause","action":"stop"}')
+        assert code == 400
+
+        # 7) Kill-switch immediately disables fast-path with 503.
+        monkeypatch.setattr(server, "MUSIC_FASTPATH_ENABLED", False)
+        code, body = post_signed("/music/v1/control", {"action": "pause"})
+        assert code == 503 and body["status"] == "fastpath_disabled"
+    finally:
+        srv.shutdown()
+        srv.server_close()

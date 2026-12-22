@@ -3288,6 +3288,59 @@ class Handler(BaseHTTPRequestHandler):
             except PermissionError:
                 return self._json(403, {"error": "permission_denied"})
             return self._json(200, res)
+        if path == "/api/wave/control":
+            if not _check_rate_limit(f"ctrl:{ip}", 60, 60.0):
+                return self._json(429, {"error": "Слишком много команд управления"})
+            body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            res = eng.control_playback(
+                profile=body.get("profile") or "Дом",
+                action=body.get("action") or "",
+                value=body.get("value"),
+                player_id=req_pid,
+                player_name=body.get("player_name") or "",
+                request_id=body.get("request_id") or "",
+            )
+            return self._json(200, res)
+        if path == "/api/wave/playlist_add":
+            if not _check_rate_limit(f"pl_mut:{ip}", 30, 60.0):
+                return self._json(429, {"error": "Слишком много запросов плейлистов"})
+            body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            res = eng.add_track_to_playlist(
+                profile=body.get("profile") or "Дом",
+                playlist_name=body.get("playlist_name") or body.get("name") or "",
+                artist=body.get("artist") or "",
+                track=body.get("track") or "",
+                uri=body.get("uri") or "",
+                player_id=req_pid,
+                player_name=body.get("player_name") or "",
+                request_id=body.get("request_id") or "",
+                create_if_missing=bool(body.get("create_if_missing", False)),
+            )
+            return self._json(200, res)
+        if path == "/api/wave/playlist_remove":
+            if not _check_rate_limit(f"pl_mut:{ip}", 30, 60.0):
+                return self._json(429, {"error": "Слишком много запросов плейлистов"})
+            body = self._read_json(require_json_ct=True)
+            req_pid = body.get("player_id") or ""
+            if req_pid and not self._validate_known_player_id(eng, req_pid):
+                return self._json(400, {"error": "Недопустимый player_id"})
+            res = eng.remove_track_from_playlist(
+                profile=body.get("profile") or "Дом",
+                playlist_name=body.get("playlist_name") or body.get("name") or "",
+                artist=body.get("artist") or "",
+                track=body.get("track") or "",
+                uri=body.get("uri") or "",
+                player_id=req_pid,
+                player_name=body.get("player_name") or "",
+                request_id=body.get("request_id") or "",
+            )
+            return self._json(200, res)
         if path == "/api/wave/sync_favorites":
             if not _check_rate_limit(f"sync:{ip}", 10, 60.0):
                 return self._json(429, {"error": "Слишком много запросов синхронизации"})

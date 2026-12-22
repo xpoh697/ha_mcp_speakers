@@ -1,0 +1,2 @@
+4392a6bf9a81cfbf8c4ad18cf8a38f56c6b7f28497d45810ddde0c62eafec385  /out/quasar-bridge-0.8.2-ma2-arm64
+c0751473494d04ddd28fa271e4e170f5eb96cae33c773c7b5cc4b999b8cce64d  /out/quasar-bridge-0.8.2-id4-ma2-arm64

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -45,7 +46,7 @@ LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
 LISTENBRAINZ_SIMILAR_ALGO = (
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
-HTTP_USER_AGENT = "ha_mcp_speakers/1.4.1 (https://github.com/xpoh1980/ha_mcp_speakers)"
+HTTP_USER_AGENT = "ha_mcp_speakers/1.5.0 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
 LIVE_PROBE_COALESCE_SECONDS = 2.0
@@ -70,6 +71,18 @@ MA_USER_TOKENS_MAX_BYTES = 64 * 1024
 MA_USER_HTTP_MAX_BYTES = 1024 * 1024
 MA_USER_HTTP_TIMEOUT_SECONDS = 8.0
 ALLOWED_MEDIA_TYPES = ("auto", "track", "artist", "album", "playlist", "radio")
+ALLOWED_PLAYBACK_CONTROL_ACTIONS = (
+    "pause",
+    "resume",
+    "stop",
+    "next",
+    "prev",
+    "seek",
+    "volume_up",
+    "volume_down",
+    "volume_set",
+)
+MAX_SEEK_SECONDS = 24 * 3600
 DEDUP_TTL_SECONDS = 60.0
 DEDUP_MAX_ENTRIES = 256
 _OPAQUE_USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -890,6 +903,10 @@ def _compact_ma_player(raw: Any) -> Optional[dict[str, Any]]:
             if isinstance(gm, str) and (gm_id := _clean_text(gm, 120)):
                 group_members.append(gm_id)
     cm = _compact_ma_current_media(raw.get("current_media"))
+    vol_raw = raw.get("volume_level")
+    vol_level: Optional[int] = None
+    if isinstance(vol_raw, (int, float)) and not isinstance(vol_raw, bool) and 0 <= vol_raw <= 100:
+        vol_level = int(round(vol_raw))
     return {
         "player_id": pid,
         "name": _clean_text(raw.get("display_name") or raw.get("name") or pid, 120),
@@ -902,6 +919,7 @@ def _compact_ma_player(raw: Any) -> Optional[dict[str, Any]]:
         "synced_to": synced_to,
         "group_members": group_members,
         "current_media": cm,
+        "volume_level": vol_level,
         "_compacted": True,
     }
 
@@ -1705,12 +1723,12 @@ class MusicAssistantClient:
             {"queue_id": queue_id, "media": safe_uris[:100], "option": "play"},
         )
 
-    def get_playlists(self, ma_url: str, token: str, limit: int = 100) -> list[dict[str, Any]]:
-        result = self.call(
-            ma_url,
-            token,
-            "music/playlists/library_items",
-            {"limit": min(max(int(limit), 1), 200), "offset": 0, "order_by": "sort_name"},
+    def get_playlists(self, ma_url: str, token: str, limit: int = 100, as_user: bool = False) -> list[dict[str, Any]]:
+        args = {"limit": min(max(int(limit), 1), 200), "offset": 0, "order_by": "sort_name"}
+        result = (
+            self.call_as_user(ma_url, token, "music/playlists/library_items", args)
+            if as_user
+            else self.call(ma_url, token, "music/playlists/library_items", args)
         )
         items = result.get("items") if isinstance(result, dict) else result
         if not isinstance(items, list):
@@ -1732,6 +1750,51 @@ class MusicAssistantClient:
                 "owner": _clean_text(it.get("owner") or "", 80),
             })
         return out
+
+    def add_playlist_tracks(self, ma_url: str, token: str, db_playlist_id: str, uris: list[str], as_user: bool = False) -> Any:
+        pid = _clean_text(str(db_playlist_id or ""), 64)
+        if not pid or "/" in pid or "\\" in pid or ".." in pid:
+            raise MusicAssistantError("invalid_playlist_id", "Некорректный ID плейлиста MA")
+        safe_uris = [u for u in uris if is_safe_ma_uri(u)]
+        if not safe_uris:
+            raise MusicAssistantError("invalid_uri", "Нет допустимых URI медиа")
+        args = {"db_playlist_id": pid, "uris": safe_uris[:20]}
+        return (
+            self.call_as_user(ma_url, token, "music/playlists/add_playlist_tracks", args)
+            if as_user
+            else self.call(ma_url, token, "music/playlists/add_playlist_tracks", args)
+        )
+
+    def get_playlist_tracks(self, ma_url: str, token: str, db_playlist_id: str, as_user: bool = False) -> list[dict[str, Any]]:
+        pid = _clean_text(str(db_playlist_id or ""), 64)
+        if not pid or "/" in pid or "\\" in pid or ".." in pid:
+            raise MusicAssistantError("invalid_playlist_id", "Некорректный ID плейлиста MA")
+        args = {"db_playlist_id": pid}
+        result = (
+            self.call_as_user(ma_url, token, "music/playlists/playlist_tracks", args)
+            if as_user
+            else self.call(ma_url, token, "music/playlists/playlist_tracks", args)
+        )
+        if isinstance(result, dict):
+            result = result.get("items")
+        if not isinstance(result, list):
+            return []
+        return [it for it in result if isinstance(it, dict)]
+
+    def remove_playlist_tracks(self, ma_url: str, token: str, db_playlist_id: str, positions: list[int], as_user: bool = False) -> Any:
+        pid = _clean_text(str(db_playlist_id or ""), 64)
+        if not pid or "/" in pid or "\\" in pid or ".." in pid:
+            raise MusicAssistantError("invalid_playlist_id", "Некорректный ID плейлиста MA")
+        # Descending order prevents index shifting if MA deletes sequentially.
+        clean_pos = sorted({int(p) for p in positions if isinstance(p, int) and not isinstance(p, bool) and p >= 0}, reverse=True)
+        if not clean_pos:
+            raise MusicAssistantError("invalid_positions", "Не указаны позиции для удаления")
+        args = {"db_playlist_id": pid, "positions_to_remove": clean_pos[:50]}
+        return (
+            self.call_as_user(ma_url, token, "music/playlists/remove_playlist_tracks", args)
+            if as_user
+            else self.call(ma_url, token, "music/playlists/remove_playlist_tracks", args)
+        )
 
     def search_playlist(self, ma_url: str, token: str, query: str, limit: int = 10) -> Optional[dict[str, Any]]:
         q = _clean_text(query, 128)
@@ -1771,6 +1834,36 @@ class MusicAssistantClient:
 
     def next_track(self, ma_url: str, token: str, queue_id: str) -> Any:
         return self.call(ma_url, token, "player_queues/next", {"queue_id": queue_id})
+
+    def prev_track(self, ma_url: str, token: str, queue_id: str) -> Any:
+        return self.call(ma_url, token, "player_queues/previous", {"queue_id": queue_id})
+
+    def pause_playback(self, ma_url: str, token: str, player_id: str) -> Any:
+        return self.call(ma_url, token, "players/cmd/pause", {"player_id": player_id})
+
+    def resume_playback(self, ma_url: str, token: str, player_id: str) -> Any:
+        return self.call(ma_url, token, "players/cmd/play", {"player_id": player_id})
+
+    def stop_playback(self, ma_url: str, token: str, player_id: str) -> Any:
+        return self.call(ma_url, token, "players/cmd/stop", {"player_id": player_id})
+
+    def seek_queue(self, ma_url: str, token: str, queue_id: str, position: int) -> Any:
+        return self.call(ma_url, token, "player_queues/seek", {"queue_id": queue_id, "position": int(position)})
+
+    def volume_up(self, ma_url: str, token: str, player_id: str, as_user: bool = False) -> Any:
+        args = {"player_id": player_id}
+        return self.call_as_user(ma_url, token, "players/cmd/volume_up", args) if as_user else self.call(ma_url, token, "players/cmd/volume_up", args)
+
+    def volume_down(self, ma_url: str, token: str, player_id: str, as_user: bool = False) -> Any:
+        args = {"player_id": player_id}
+        return self.call_as_user(ma_url, token, "players/cmd/volume_down", args) if as_user else self.call(ma_url, token, "players/cmd/volume_down", args)
+
+    def volume_set(self, ma_url: str, token: str, player_id: str, volume_level: int, as_user: bool = False) -> Any:
+        level = int(volume_level)
+        if level < 0 or level > 100:
+            raise MusicAssistantError("invalid_volume", "Громкость должна быть от 0 до 100")
+        args = {"player_id": player_id, "volume_level": level}
+        return self.call_as_user(ma_url, token, "players/cmd/volume_set", args) if as_user else self.call(ma_url, token, "players/cmd/volume_set", args)
 
     def get_library_tracks(
         self,
@@ -4360,6 +4453,530 @@ class WaveEngine:
         }
         self._dedup_set("play_media", request_id, result, profile=str(profile or ""))
         return result
+
+    @staticmethod
+    def _clean_playlist_name(name: Any) -> str:
+        s = _clean_text(name, 120)
+        if not s or "/" in s or "\\" in s or ".." in s:
+            raise ValueError("Некорректное название плейлиста")
+        return s
+
+    def control_playback(
+        self,
+        profile: Any,
+        action: str,
+        value: Any = None,
+        player_id: str = "",
+        player_name: str = "",
+        request_id: str = "",
+    ) -> dict[str, Any]:
+        """Execute direct MA playback/volume control without any LLM involvement.
+
+        Transport commands (pause/resume/stop/next/prev/seek) use the shared device-scoped
+        token. Volume commands prefer the speaking user's token when configured and never
+        silently fall back to the shared token on user-token 401/403 errors.
+        """
+        cached = self._dedup_get("control", request_id, profile=str(profile or ""))
+        if cached is not None:
+            cached["deduplicated"] = True
+            return cached
+
+        act = normalize_key(action)
+        if act not in ALLOWED_PLAYBACK_CONTROL_ACTIONS:
+            raise ValueError("Недопустимое действие управления")
+
+        num_val: Optional[int] = None
+        if act == "volume_set":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("Для volume_set требуется числовое значение 0..100")
+            if not math.isfinite(value) or float(value) != int(value):
+                raise ValueError("Для volume_set требуется целое конечное значение 0..100")
+            num_val = int(value)
+            if num_val < 0 or num_val > 100:
+                raise ValueError("Громкость должна быть в диапазоне 0..100")
+        elif act == "seek":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("Для seek требуется позиция в секундах")
+            if not math.isfinite(value) or float(value) != int(value):
+                raise ValueError("Для seek требуется целое конечное значение в секундах")
+            num_val = int(value)
+            if num_val < 0 or num_val > MAX_SEEK_SECONDS:
+                raise ValueError("Недопустимая позиция перемотки")
+
+        def _get_ctx(c: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+            prof_row = dict(self._resolve_profile(c, profile))
+            sess_row = c.execute(
+                "SELECT player_id, player_name FROM wave_sessions WHERE profile_id = ?",
+                (prof_row["id"],),
+            ).fetchone()
+            return prof_row, (dict(sess_row) if sess_row else {})
+
+        prof, prev_sess = self._run_read(_get_ctx)
+        cfg = self._get_raw_settings()
+        shared_token = self._effective_ma_token(cfg)
+        is_volume = act in ("volume_up", "volume_down", "volume_set")
+
+        use_http = False
+        token_scope = "shared_device"
+        eff_token = shared_token
+        if is_volume:
+            user_tok, token_scope = self._resolve_user_ma_token(cfg, prof["name"])
+            if token_scope in ("origin_mismatch", "config_error"):
+                return {
+                    "ok": False,
+                    "profile": prof["name"],
+                    "token_scope": token_scope,
+                    "status": token_scope,
+                    "error": "Токены пользователей MA не совпадают с адресом или файл повреждён",
+                }
+            use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
+            eff_token = user_tok.reveal() if user_tok is not None else shared_token
+        elif cfg["ma_token"] and not shared_token:
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "token_scope": "origin_mismatch",
+                "status": "token_origin_mismatch",
+                "error": "Токен MA привязан к другому адресу",
+            }
+
+        eff_player_id = _clean_text(player_id, 120) or prev_sess.get("player_id", "")
+        eff_player_name = _clean_text(player_name, 120) or prev_sess.get("player_name", "")
+        if eff_player_id and not _is_valid_player_id(eff_player_id):
+            raise ValueError("Некорректный player_id")
+
+        player, p_err = self._resolve_ma_player(cfg["ma_url"], shared_token or eff_token, eff_player_id, eff_player_name)
+        if not player:
+            return {"ok": False, "profile": prof["name"], "token_scope": token_scope, **p_err}
+
+        pid = player["player_id"]
+        pname = player["name"]
+        pstate = _normalize_playback_state(player.get("playback_state") or player.get("state"))
+
+        try:
+            if act == "pause":
+                self.ma.pause_playback(cfg["ma_url"], shared_token, pid)
+                new_state = "paused"
+            elif act == "resume":
+                self.ma.resume_playback(cfg["ma_url"], shared_token, pid)
+                new_state = "playing"
+            elif act == "stop":
+                self.ma.stop_playback(cfg["ma_url"], shared_token, pid)
+                new_state = "idle"
+            elif act == "next":
+                self.ma.next_track(cfg["ma_url"], shared_token, pid)
+                new_state = "playing"
+            elif act == "prev":
+                self.ma.prev_track(cfg["ma_url"], shared_token, pid)
+                new_state = "playing"
+            elif act == "seek":
+                assert num_val is not None
+                self.ma.seek_queue(cfg["ma_url"], shared_token, pid, num_val)
+                new_state = pstate or "playing"
+            elif act == "volume_up":
+                self.ma.volume_up(cfg["ma_url"], eff_token, pid, as_user=use_http)
+                new_state = pstate
+            elif act == "volume_down":
+                self.ma.volume_down(cfg["ma_url"], eff_token, pid, as_user=use_http)
+                new_state = pstate
+            else:  # volume_set
+                assert num_val is not None
+                self.ma.volume_set(cfg["ma_url"], eff_token, pid, num_val, as_user=use_http)
+                new_state = pstate
+        except MusicAssistantError as exc:
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "action": act,
+                "token_scope": token_scope,
+                "status": exc.status,
+                "error": exc.message,
+                "fallback_yandex": is_volume and exc.status in ("ma_error", "http_error"),
+            }
+
+        with self._live_lock:
+            if pid in self._live_players and new_state:
+                self._live_players[pid]["state"] = new_state
+                self._live_players[pid]["playback_state"] = new_state
+            if pid in self._live_players and act == "volume_set" and num_val is not None:
+                self._live_players[pid]["volume_level"] = num_val
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "profile": prof["name"],
+            "action": act,
+            "token_scope": token_scope,
+            "player_id": pid,
+            "player_name": pname,
+            "playback_state": new_state,
+        }
+        if num_val is not None:
+            res["value"] = num_val
+        self._dedup_set("control", request_id, res, profile=str(profile or ""))
+        return res
+
+    def _resolve_track_for_playlist(
+        self,
+        prof_id: int,
+        artist: str,
+        track: str,
+        uri: str,
+        player_id: str,
+        player_name: str,
+    ) -> tuple[str, str, str, str]:
+        artist_c = _clean_text(artist)
+        track_c = _clean_text(track)
+        uri_c = _clean_text(uri, 512)
+        if uri_c and not is_safe_ma_uri(uri_c):
+            raise ValueError("Недопустимый URI трека")
+        if artist_c and track_c:
+            return artist_c, track_c, uri_c, "explicit"
+
+        def _get_sess_pid(c: sqlite3.Connection) -> str:
+            row = c.execute("SELECT player_id FROM wave_sessions WHERE profile_id = ?", (prof_id,)).fetchone()
+            return row["player_id"] if row else ""
+
+        sess_pid = self._run_read(_get_sess_pid)
+        live_track, live_src, _ = self._resolve_live_track_for_feedback(
+            prof_id,
+            sess_pid,
+            player_id=_clean_text(player_id, 120),
+            player_name=_clean_text(player_name, 120),
+        )
+        if live_track is not None:
+            if live_track.get("track_kind") == "radio":
+                raise ValueError("Радиопоток нельзя добавить или удалить из плейлиста")
+            la = _clean_text(live_track.get("artist") or "")
+            lt = _clean_text(live_track.get("track") or "")
+            lu = _clean_text(live_track.get("uri") or "", 512)
+            if lu and not is_safe_ma_uri(lu):
+                lu = ""
+            if la and lt:
+                return la, lt, lu, live_src if live_src in ("live", "cache") else "live"
+            raise TrackConflictError(
+                "live_track_incomplete",
+                "Не удалось определить исполнителя текущего трека",
+                current_track=live_track,
+            )
+        raise TrackConflictError(
+            "live_track_unavailable",
+            "Сейчас ничего не играет в Music Assistant",
+            current_track=None,
+        )
+
+    def _find_local_profile_playlist(self, prof_id: int, playlist_name: str) -> Optional[dict[str, Any]]:
+        want = normalize_key(playlist_name)
+        pls = self.list_playlists(profile=prof_id)
+        exact = next((p for p in pls if normalize_key(p["name"]) == want), None)
+        if exact is not None:
+            return exact
+        subs = [p for p in pls if want in normalize_key(p["name"])]
+        if len(subs) == 1:
+            return subs[0]
+        return None
+
+    def _find_ma_playlist_by_name(
+        self,
+        cfg: dict[str, str],
+        token: str,
+        use_http: bool,
+        playlist_name: str,
+    ) -> tuple[Optional[dict[str, Any]], str]:
+        if not hasattr(self.ma, "get_playlists"):
+            return None, "skipped"
+        try:
+            pls = self.ma.get_playlists(cfg["ma_url"], token, limit=100, as_user=use_http)
+        except MusicAssistantError as exc:
+            return None, exc.status
+        want = normalize_key(playlist_name)
+        exact = next((p for p in pls if normalize_key(p["name"]) == want), None)
+        if exact is not None:
+            return exact, "ok"
+        subs = [p for p in pls if want in normalize_key(p["name"])]
+        if len(subs) == 1:
+            return subs[0], "ok"
+        return None, "not_found"
+
+    def add_track_to_playlist(
+        self,
+        profile: Any,
+        playlist_name: str,
+        artist: str = "",
+        track: str = "",
+        uri: str = "",
+        player_id: str = "",
+        player_name: str = "",
+        request_id: str = "",
+        create_if_missing: bool = False,
+    ) -> dict[str, Any]:
+        """Add current live (or explicit) track to caller's local playlist and best-effort to MA playlist.
+
+        Never silently creates a missing playlist unless create_if_missing=True.
+        Never falls back from a per-user MA token to the shared token on 401/403.
+        """
+        cached = self._dedup_get("playlist_add", request_id, profile=str(profile or ""))
+        if cached is not None:
+            cached["deduplicated"] = True
+            return cached
+
+        name_c = self._clean_playlist_name(playlist_name)
+        prof = self._run_read(lambda c: dict(self._resolve_profile(c, profile)))
+        pid_c = _clean_text(player_id, 120)
+        if pid_c and not _is_valid_player_id(pid_c):
+            raise ValueError("Некорректный player_id")
+
+        artist_c, track_c, uri_c, track_src = self._resolve_track_for_playlist(
+            prof["id"], artist, track, uri, pid_c, player_name
+        )
+        cfg = self._get_raw_settings()
+        shared_token = self._effective_ma_token(cfg)
+        user_tok, token_scope = self._resolve_user_ma_token(cfg, prof["name"])
+        use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
+        eff_token = user_tok.reveal() if user_tok is not None else shared_token
+        # Only mutate MA library playlists with the user's own LLAT token (so MA enforces
+        # ownership), or on the explicit shared "Дом" profile when using shared token.
+        can_sync_ma = (
+            token_scope not in ("origin_mismatch", "config_error")
+            and bool(eff_token)
+            and (use_http or prof["name"] == "Дом")
+            and not (cfg["ma_token"] and not shared_token and not use_http)
+        )
+
+        local_pl = self._find_local_profile_playlist(prof["id"], name_c)
+        ma_pl: Optional[dict[str, Any]] = None
+        ma_sync_status = "skipped_no_user_token" if (not use_http and prof["name"] != "Дом") else "skipped"
+
+        if can_sync_ma and hasattr(self.ma, "add_playlist_tracks"):
+            ma_pl, ma_find_st = self._find_ma_playlist_by_name(cfg, eff_token, use_http, name_c)
+            if ma_find_st == "user_not_permitted":
+                ma_sync_status = "user_not_permitted"
+                if local_pl is None and not create_if_missing:
+                    return {
+                        "ok": False,
+                        "profile": prof["name"],
+                        "token_scope": token_scope,
+                        "status": "user_not_permitted",
+                        "playlist_name": name_c,
+                        "error": "Токен пользователя MA отклонён",
+                    }
+
+        if local_pl is None and ma_pl is None:
+            if not create_if_missing:
+                return {
+                    "ok": False,
+                    "profile": prof["name"],
+                    "token_scope": token_scope,
+                    "status": "playlist_not_found",
+                    "playlist_name": name_c,
+                    "artist": artist_c,
+                    "track": track_c,
+                    "error": f"Плейлист «{name_c}» не найден",
+                }
+            local_pl = self.create_playlist(prof["name"], name_c)
+
+        already_present = False
+        local_added = False
+        resolved_uri = uri_c
+        if not resolved_uri:
+            resolved_uri = self._lookup_local_safe_uri(artist_c, track_c)
+
+        if local_pl is not None:
+            pl_data = self.get_playlist_items(int(local_pl["id"]))
+            items = (pl_data or {}).get("items") or []
+            want_tkey = make_track_key(artist_c, track_c)
+            want_uri_norm = _normalize_ma_uri(resolved_uri) if resolved_uri else ""
+            for it in items:
+                it_uri_norm = _normalize_ma_uri(it.get("uri") or "") if it.get("uri") else ""
+                if (want_uri_norm and it_uri_norm == want_uri_norm) or make_track_key(it.get("artist", ""), it.get("track", "")) == want_tkey:
+                    already_present = True
+                    break
+            if not already_present:
+                self.add_playlist_item(
+                    playlist_id=int(local_pl["id"]),
+                    artist=artist_c,
+                    track=track_c,
+                    uri=resolved_uri,
+                    source="voice",
+                )
+                local_added = True
+
+        partial = False
+        if ma_pl is not None and hasattr(self.ma, "add_playlist_tracks") and ma_sync_status != "user_not_permitted":
+            if not resolved_uri:
+                ma_sync_status = "no_uri"
+                partial = local_added
+                if local_pl is None:
+                    return {
+                        "ok": False,
+                        "profile": prof["name"],
+                        "token_scope": token_scope,
+                        "status": "uri_required",
+                        "playlist_name": ma_pl["name"],
+                        "artist": artist_c,
+                        "track": track_c,
+                        "ma_sync": ma_sync_status,
+                        "error": "Не удалось получить URI трека для плейлиста Music Assistant",
+                    }
+            else:
+                ma_db_id = str(ma_pl.get("id") or "").removeprefix("ma:")
+                if not ma_db_id:
+                    ma_sync_status = "no_playlist_id"
+                    partial = local_added
+                else:
+                    try:
+                        self.ma.add_playlist_tracks(cfg["ma_url"], eff_token, ma_db_id, [resolved_uri], as_user=use_http)
+                        ma_sync_status = "synced"
+                    except MusicAssistantError as exc:
+                        ma_sync_status = exc.status
+                        partial = local_added
+                        if local_pl is None:
+                            return {
+                                "ok": False,
+                                "profile": prof["name"],
+                                "token_scope": token_scope,
+                                "status": exc.status,
+                                "playlist_name": ma_pl["name"],
+                                "artist": artist_c,
+                                "track": track_c,
+                                "error": exc.message,
+                            }
+
+        res = {
+            "ok": True,
+            "profile": prof["name"],
+            "token_scope": token_scope,
+            "playlist_name": (local_pl or ma_pl)["name"],
+            "origin": "both" if (local_pl is not None and ma_pl is not None) else ("local" if local_pl is not None else "ma"),
+            "artist": artist_c,
+            "track": track_c,
+            "resolved_track_source": track_src,
+            "already_present": already_present and ma_sync_status != "synced",
+            "local_added": local_added,
+            "ma_sync": ma_sync_status,
+            "partial": partial,
+        }
+        self._dedup_set("playlist_add", request_id, res, profile=str(profile or ""))
+        return res
+
+    def remove_track_from_playlist(
+        self,
+        profile: Any,
+        playlist_name: str,
+        artist: str = "",
+        track: str = "",
+        uri: str = "",
+        player_id: str = "",
+        player_name: str = "",
+        request_id: str = "",
+    ) -> dict[str, Any]:
+        """Remove current live (or explicit) track strictly from caller's own playlist."""
+        cached = self._dedup_get("playlist_remove", request_id, profile=str(profile or ""))
+        if cached is not None:
+            cached["deduplicated"] = True
+            return cached
+
+        name_c = self._clean_playlist_name(playlist_name)
+        prof = self._run_read(lambda c: dict(self._resolve_profile(c, profile)))
+        pid_c = _clean_text(player_id, 120)
+        if pid_c and not _is_valid_player_id(pid_c):
+            raise ValueError("Некорректный player_id")
+
+        artist_c, track_c, uri_c, track_src = self._resolve_track_for_playlist(
+            prof["id"], artist, track, uri, pid_c, player_name
+        )
+        want_tkey = make_track_key(artist_c, track_c)
+        want_uri_norm = _normalize_ma_uri(uri_c) if uri_c else ""
+
+        local_pl = self._find_local_profile_playlist(prof["id"], name_c)
+        removed_local = 0
+        if local_pl is not None:
+            pl_data = self.get_playlist_items(int(local_pl["id"]))
+            for it in (pl_data or {}).get("items") or []:
+                it_uri_norm = _normalize_ma_uri(it.get("uri") or "") if it.get("uri") else ""
+                if (want_uri_norm and it_uri_norm == want_uri_norm) or make_track_key(it.get("artist", ""), it.get("track", "")) == want_tkey:
+                    if self.delete_playlist_item(int(local_pl["id"]), int(it["id"])):
+                        removed_local += 1
+
+        cfg = self._get_raw_settings()
+        shared_token = self._effective_ma_token(cfg)
+        user_tok, token_scope = self._resolve_user_ma_token(cfg, prof["name"])
+        use_http = token_scope in ("user", "home_token") and user_tok is not None and hasattr(self.ma, "call_as_user")
+        eff_token = user_tok.reveal() if user_tok is not None else shared_token
+        # Never mutate MA playlists with the shared admin token on behalf of a personal
+        # profile lacking its own LLAT (prevents cross-profile deletion in MA library).
+        can_sync_ma = (
+            token_scope not in ("origin_mismatch", "config_error")
+            and bool(eff_token)
+            and (use_http or prof["name"] == "Дом")
+            and not (cfg["ma_token"] and not shared_token and not use_http)
+        )
+
+        ma_pl: Optional[dict[str, Any]] = None
+        ma_sync_status = "skipped_no_user_token" if (not use_http and prof["name"] != "Дом") else "skipped"
+        removed_ma = 0
+        if can_sync_ma and hasattr(self.ma, "get_playlist_tracks") and hasattr(self.ma, "remove_playlist_tracks"):
+            ma_pl, ma_find_st = self._find_ma_playlist_by_name(cfg, eff_token, use_http, name_c)
+            if ma_find_st == "user_not_permitted":
+                ma_sync_status = "user_not_permitted"
+            elif ma_pl is not None:
+                ma_db_id = str(ma_pl.get("id") or "").removeprefix("ma:")
+                if ma_db_id:
+                    try:
+                        ma_tracks = self.ma.get_playlist_tracks(cfg["ma_url"], eff_token, ma_db_id, as_user=use_http)
+                        positions: list[int] = []
+                        for idx, mt in enumerate(ma_tracks):
+                            mt_uri = _normalize_ma_uri(_clean_text(mt.get("uri") or "", 512))
+                            mt_name = _clean_text(mt.get("name") or "")
+                            mt_artists = _extract_artists_list(mt.get("artists"))
+                            mt_artist = mt_artists[0] if mt_artists else ""
+                            if (want_uri_norm and mt_uri == want_uri_norm) or (mt_artist and mt_name and make_track_key(mt_artist, mt_name) == want_tkey):
+                                pos_val = mt.get("position")
+                                positions.append(int(pos_val) if isinstance(pos_val, int) and not isinstance(pos_val, bool) else idx)
+                        if positions:
+                            desc_pos = sorted(set(positions), reverse=True)
+                            self.ma.remove_playlist_tracks(cfg["ma_url"], eff_token, ma_db_id, desc_pos, as_user=use_http)
+                            removed_ma = len(desc_pos)
+                            ma_sync_status = "synced"
+                        else:
+                            ma_sync_status = "track_not_in_playlist"
+                    except MusicAssistantError as exc:
+                        ma_sync_status = exc.status
+
+        if local_pl is None and ma_pl is None:
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "token_scope": token_scope,
+                "status": "playlist_not_found",
+                "playlist_name": name_c,
+                "error": f"Плейлист «{name_c}» не найден",
+            }
+        if removed_local == 0 and removed_ma == 0:
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "token_scope": token_scope,
+                "status": "track_not_found",
+                "playlist_name": (local_pl or ma_pl)["name"],
+                "artist": artist_c,
+                "track": track_c,
+                "ma_sync": ma_sync_status,
+                "error": "Текущий трек не найден в этом плейлисте",
+            }
+        res = {
+            "ok": True,
+            "profile": prof["name"],
+            "token_scope": token_scope,
+            "playlist_name": (local_pl or ma_pl)["name"],
+            "artist": artist_c,
+            "track": track_c,
+            "resolved_track_source": track_src,
+            "removed_local": removed_local,
+            "removed_ma": removed_ma,
+            "ma_sync": ma_sync_status,
+        }
+        self._dedup_set("playlist_remove", request_id, res, profile=str(profile or ""))
+        return res
 
     # ------------------------------------------------------------------
     # Recommendation engine ('My Wave')

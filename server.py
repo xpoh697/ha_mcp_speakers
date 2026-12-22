@@ -1,5 +1,5 @@
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -24,10 +24,34 @@ IDENTITY_MAP_PATH = os.environ.get("IDENTITY_MAP_PATH", "/data/identity_map.json
 INTERNAL_API_TOKEN_PATH = os.environ.get("INTERNAL_API_TOKEN_PATH", "/data/internal-api.token")
 SPEAKERS_PATH = os.environ.get("SPEAKERS_PATH", "/data/speakers.json")
 MAX_MCP_BODY_BYTES = 131072
+MAX_MUSIC_BODY_BYTES = 16384
 ALLOWED_WAVE_ACTIONS = {"like", "dislike", "skip"}
+ALLOWED_MUSIC_FASTPATH_ACTIONS = {
+    "status",
+    "play",
+    "control",
+    "feedback",
+    "playlist_list",
+    "playlist_add",
+    "playlist_remove",
+}
+ALLOWED_FASTPATH_CONTROL_ACTIONS = {
+    "pause",
+    "resume",
+    "stop",
+    "next",
+    "prev",
+    "seek",
+    "volume_up",
+    "volume_down",
+    "volume_set",
+}
 IDENTITY_MAX_SKEW_SECONDS = 60
 IDENTITY_NONCE_TTL_SECONDS = 120
 IDENTITY_NONCE_MAX = 4096
+_MUSIC_RATE_MAX_KEYS = 512
+_music_rate_lock = threading.Lock()
+_music_rate_buckets = {}
 
 _QUASAR_HEADER_NAMES = (
     "X-Quasar-Speaker-Id",
@@ -90,6 +114,12 @@ ALLOWED_READ_DOMAINS = set(OPTS.get("allowed_read_domains") or ["sensor", "binar
 CACHE_TTL = int(OPTS.get("cache_ttl_seconds") or 15)
 IDENTITY_FORWARDING_ENABLED = bool(OPTS.get("identity_forwarding_enabled", True))
 ALLOW_CROSS_PROFILE = bool(OPTS.get("allow_cross_profile", False))
+MUSIC_FASTPATH_ENABLED = str(os.environ.get("MUSIC_FASTPATH_ENABLED", OPTS.get("music_fastpath_enabled", True))).strip().lower() not in ("0", "false", "no", "off")
+MUSIC_FASTPATH_SPEAKERS = {
+    str(s).strip()
+    for s in (OPTS.get("music_fastpath_speakers") or [])
+    if isinstance(s, str) and str(s).strip()
+}
 
 
 @dataclass
@@ -779,7 +809,336 @@ HANDLERS = {
 }
 
 
+def _check_music_rate_limit(key, max_calls, window_sec=60.0):
+    now = time.monotonic()
+    with _music_rate_lock:
+        if len(_music_rate_buckets) > _MUSIC_RATE_MAX_KEYS:
+            stale = [k for k, dq in _music_rate_buckets.items() if not dq or now - dq[-1] > window_sec]
+            for k in stale:
+                _music_rate_buckets.pop(k, None)
+            while len(_music_rate_buckets) > _MUSIC_RATE_MAX_KEYS:
+                _music_rate_buckets.pop(next(iter(_music_rate_buckets)), None)
+        dq = _music_rate_buckets.get(key)
+        if dq is None:
+            dq = deque()
+            _music_rate_buckets[key] = dq
+        while dq and now - dq[0] > window_sec:
+            dq.popleft()
+        if len(dq) >= max_calls:
+            return False
+        dq.append(now)
+        return True
+
+
+def _loads_strict_json(raw_body, max_depth=12):
+    if not raw_body:
+        return {}
+
+    def _no_dup(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError("duplicate_json_key")
+            out[k] = v
+        return out
+
+    data = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_no_dup)
+    if not isinstance(data, dict):
+        raise ValueError("expected_json_object")
+
+    def _check_depth(obj, d):
+        if d > max_depth:
+            raise ValueError("json_too_deep")
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _check_depth(v, d + 1)
+        elif isinstance(obj, list):
+            for v in obj:
+                _check_depth(v, d + 1)
+
+    _check_depth(data, 0)
+    return data
+
+
+def _wave_panel_fastpath_request(method, path, body=None, timeout=10):
+    url = f"{WAVE_PANEL_URL}{path}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    internal_tok = _read_secret_file(INTERNAL_API_TOKEN_PATH)
+    if internal_tok:
+        headers["X-Internal-Token"] = internal_tok
+    headers["X-Internal-Source"] = "music_fastpath"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+            return resp.status, (parsed if isinstance(parsed, dict) else {"result": parsed})
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = json.loads(exc.read().decode("utf-8"))
+            if not isinstance(err_body, dict):
+                err_body = {"error": f"HTTP {exc.code}"}
+        except Exception:
+            err_body = {"error": f"HTTP {exc.code}"}
+        err_body.setdefault("ok", False)
+        return int(exc.code), err_body
+    except Exception as exc:
+        return 503, {"ok": False, "status": "panel_unreachable", "error": f"Wave engine unreachable ({type(exc).__name__})"}
+
+
+def _fastpath_speech_play(res, fallback_kind="track"):
+    if not res.get("ok"):
+        st = str(res.get("status") or "")
+        if st == "not_found_in_ma":
+            return "Не нашла это в Music Assistant."
+        if st == "playlist_not_found":
+            return "Не нашла такой плейлист."
+        if st == "user_not_permitted":
+            return "Нет доступа к Music Assistant под вашим профилем."
+        return "Не удалось включить музыку в Music Assistant."
+    if fallback_kind == "wave":
+        return "Включаю вашу волну."
+    if fallback_kind == "playlist":
+        pl = res.get("playlist") or {}
+        name = _wave_clean_str(pl.get("name") or "", 60)
+        return f"Включаю плейлист {name}." if name else "Включаю плейлист."
+    item = res.get("item") or {}
+    title = _wave_clean_str(item.get("name") or item.get("track") or "", 60)
+    artist = _wave_clean_str(item.get("artist") or "", 50)
+    if artist and title and artist.casefold() != title.casefold():
+        return f"Включаю {artist}, {title}."
+    return f"Включаю {title}." if title else "Включаю."
+
+
+def _fastpath_speech_control(action, res):
+    if not res.get("ok"):
+        if res.get("status") == "user_not_permitted":
+            return "Нет доступа к управлению под вашим профилем."
+        return "Не удалось выполнить команду воспроизведения."
+    return {
+        "pause": "Поставила на паузу.",
+        "resume": "Продолжаю.",
+        "stop": "Остановила музыку.",
+        "next": "Следующий трек.",
+        "prev": "Предыдущий трек.",
+        "seek": "Перемотала.",
+        "volume_up": "Сделала громче.",
+        "volume_down": "Сделала тише.",
+        "volume_set": f"Громкость {res.get('value')}." if res.get("value") is not None else "Громкость изменена.",
+    }.get(action, "Готово.")
+
+
+def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
+    if action not in ALLOWED_MUSIC_FASTPATH_ACTIONS:
+        return 404, {"ok": False, "error": "unknown_action"}
+
+    profile = req_ctx.profile if req_ctx.forwarded else "Дом"
+    player_id = str(speaker_entry.get("ma_player_id") or "").strip()
+    player_name = str(speaker_entry.get("ma_player_name") or "").strip()
+    if not player_id:
+        return 409, {"ok": False, "status": "no_player_mapped", "error": "Для колонки не выбран плеер Music Assistant", "speech": "Для этой колонки не выбран плеер Music Assistant."}
+
+    raw_rid = body.get("request_id")
+    if isinstance(raw_rid, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw_rid.strip()):
+        request_id = raw_rid.strip()
+    else:
+        request_id = req_ctx.nonce or uuid.uuid4().hex
+
+    if action == "status":
+        qs = urllib.parse.urlencode({"profile": profile, "player_id": player_id, "probe": "1"})
+        code, res = _wave_panel_fastpath_request("GET", f"/api/wave/status?{qs}", timeout=4)
+        cur = res.get("current_track") or {}
+        state = str(cur.get("playback_state") or cur.get("state") or "")
+        if not state:
+            for p in (res.get("players") or []):
+                if isinstance(p, dict) and p.get("player_id") == player_id:
+                    state = str(p.get("playback_state") or p.get("state") or "")
+                    break
+        active = state in ("playing", "paused")
+        return code, {
+            "ok": bool(res.get("ok", code == 200)),
+            "active": active,
+            "playback_state": state or "idle",
+            "ma_status": res.get("ma_status", ""),
+            "current_track": {
+                "artist": cur.get("artist", ""),
+                "track": cur.get("track", ""),
+                "track_kind": cur.get("track_kind", ""),
+            } if cur else None,
+            "identity_forwarded": bool(req_ctx.forwarded),
+        }
+
+    if action == "play":
+        kind = _wave_clean_str(body.get("kind"), 20).lower() or "media"
+        if kind == "wave":
+            payload = {
+                "profile": profile,
+                "player_id": player_id,
+                "player_name": player_name,
+                "seed": _wave_clean_str(body.get("seed"), 160),
+                "mood": _wave_clean_str(body.get("mood"), 60),
+            }
+            code, res = _wave_panel_fastpath_request("POST", "/api/wave/start", body=payload, timeout=10)
+            res["speech"] = _fastpath_speech_play(res, "wave")
+            res["identity_forwarded"] = bool(req_ctx.forwarded)
+            return code, res
+        if kind == "playlist":
+            payload = {
+                "profile": profile,
+                "name": _wave_clean_str(body.get("playlist_name") or body.get("name") or body.get("query"), 120),
+                "player_id": player_id,
+                "player_name": player_name,
+                "request_id": request_id,
+            }
+            code, res = _wave_panel_fastpath_request("POST", "/api/wave/play_playlist", body=payload, timeout=10)
+            res["speech"] = _fastpath_speech_play(res, "playlist")
+            res["identity_forwarded"] = bool(req_ctx.forwarded)
+            return code, res
+        media_type = _wave_clean_str(body.get("media_type"), 20).lower() or "auto"
+        if media_type not in ("auto", "track", "artist", "album", "playlist", "radio"):
+            return 400, {"ok": False, "error": "invalid_media_type"}
+        payload = {
+            "profile": profile,
+            "query": _wave_clean_str(body.get("query"), 160),
+            "media_type": media_type,
+            "radio_mode": bool(body.get("radio_mode", False)),
+            "player_id": player_id,
+            "player_name": player_name,
+            "request_id": request_id,
+        }
+        code, res = _wave_panel_fastpath_request("POST", "/api/wave/play", body=payload, timeout=10)
+        res["speech"] = _fastpath_speech_play(res, "media")
+        res["identity_forwarded"] = bool(req_ctx.forwarded)
+        return code, res
+
+    if action == "control":
+        ctrl_action = _wave_clean_str(body.get("action"), 20).lower()
+        if ctrl_action not in ALLOWED_FASTPATH_CONTROL_ACTIONS:
+            return 400, {"ok": False, "error": "invalid_control_action"}
+        payload = {
+            "profile": profile,
+            "action": ctrl_action,
+            "player_id": player_id,
+            "player_name": player_name,
+            "request_id": request_id,
+        }
+        if "value" in body and body["value"] is not None:
+            payload["value"] = body["value"]
+        code, res = _wave_panel_fastpath_request("POST", "/api/wave/control", body=payload, timeout=6)
+        res["speech"] = _fastpath_speech_control(ctrl_action, res)
+        res["identity_forwarded"] = bool(req_ctx.forwarded)
+        return code, res
+
+    if action == "feedback":
+        fb_action = _wave_clean_str(body.get("action"), 20).lower()
+        if fb_action not in ALLOWED_WAVE_ACTIONS:
+            return 400, {"ok": False, "error": "invalid_feedback_action"}
+        payload = {
+            "profile": profile,
+            "action": fb_action,
+            "player_id": player_id,
+            "player_name": player_name,
+            "allow_session_fallback": False,
+            "request_id": request_id,
+        }
+        code, res = _wave_panel_fastpath_request("POST", "/api/wave/feedback", body=payload, timeout=8)
+        if code == 200 and res.get("ok"):
+            speech = "Поставила лайк." if fb_action == "like" else ("Поставила дизлайк." if fb_action == "dislike" else "Пропустила трек.")
+        elif res.get("status") == "live_track_unavailable":
+            speech = "Сейчас ничего не играет в Music Assistant."
+        else:
+            speech = "Не удалось оценить текущий трек."
+        res["speech"] = speech
+        res["identity_forwarded"] = bool(req_ctx.forwarded)
+        return code, res
+
+    if action == "playlist_list":
+        qs = urllib.parse.urlencode({"profile": profile, "include_ma": "1"})
+        code, res = _wave_panel_fastpath_request("GET", f"/api/wave/playlists?{qs}", timeout=6)
+        pls = res.get("playlists") or []
+        names = [_wave_clean_str(p.get("name"), 40) for p in pls if isinstance(p, dict) and p.get("name")][:8]
+        if names:
+            res["speech"] = "Ваши плейлисты: " + ", ".join(names) + "."
+        else:
+            res["speech"] = "У вас пока нет плейлистов."
+        res["identity_forwarded"] = bool(req_ctx.forwarded)
+        return code, res
+
+    if action == "playlist_add":
+        pl_name = _wave_clean_str(body.get("playlist_name") or body.get("name"), 120)
+        safe_pl_label = re.sub(r"[\x00-\x1f\x7f<>]", "", pl_name)[:50]
+        if not pl_name:
+            return 400, {"ok": False, "error": "missing_playlist_name", "speech": "Назовите плейлист."}
+        payload = {
+            "profile": profile,
+            "playlist_name": pl_name,
+            "player_id": player_id,
+            "player_name": player_name,
+            "request_id": request_id,
+            "create_if_missing": bool(body.get("create_if_missing", False)),
+        }
+        code, res = _wave_panel_fastpath_request("POST", "/api/wave/playlist_add", body=payload, timeout=10)
+        if code == 200 and res.get("ok"):
+            shown = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(res.get("playlist_name") or pl_name, 50))
+            if res.get("already_present"):
+                res["speech"] = f"Этот трек уже есть в плейлисте {shown}."
+            elif res.get("partial"):
+                res["speech"] = f"Добавила в локальный плейлист {shown}, но синхронизировать с Music Assistant не удалось."
+            else:
+                res["speech"] = f"Добавила в плейлист {shown}."
+        elif res.get("status") == "playlist_not_found":
+            res["speech"] = f"Плейлист {safe_pl_label} не найден."
+        elif res.get("status") == "uri_required":
+            res["speech"] = "Не удалось добавить этот трек в плейлист Music Assistant."
+        elif res.get("status") == "live_track_unavailable":
+            res["speech"] = "Сейчас ничего не играет в Music Assistant."
+        elif res.get("status") == "user_not_permitted":
+            res["speech"] = "Нет доступа к плейлистам под вашим профилем."
+        else:
+            res["speech"] = "Не удалось добавить трек в плейлист."
+        res["identity_forwarded"] = bool(req_ctx.forwarded)
+        return code, res
+
+    # playlist_remove (destructive: fail-closed when speaker voice is not verified/mapped!)
+    if not req_ctx.forwarded:
+        return 403, {
+            "ok": False,
+            "status": "identity_required",
+            "error": "identity_required",
+            "speech": "Не узнала ваш голос — не могу удалить трек из плейлиста.",
+            "identity_forwarded": False,
+        }
+    pl_name = _wave_clean_str(body.get("playlist_name") or body.get("name"), 120)
+    safe_pl_label = re.sub(r"[\x00-\x1f\x7f<>]", "", pl_name)[:50]
+    if not pl_name:
+        return 400, {"ok": False, "error": "missing_playlist_name", "speech": "Назовите плейлист."}
+    payload = {
+        "profile": profile,
+        "playlist_name": pl_name,
+        "player_id": player_id,
+        "player_name": player_name,
+        "request_id": request_id,
+    }
+    code, res = _wave_panel_fastpath_request("POST", "/api/wave/playlist_remove", body=payload, timeout=10)
+    if code == 200 and res.get("ok"):
+        shown = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(res.get("playlist_name") or pl_name, 50))
+        res["speech"] = f"Удалила трек из плейлиста {shown}."
+    elif res.get("status") == "playlist_not_found":
+        res["speech"] = f"Плейлист {safe_pl_label} не найден."
+    elif res.get("status") == "track_not_found":
+        res["speech"] = "Этого трека нет в плейлисте."
+    elif res.get("status") == "live_track_unavailable":
+        res["speech"] = "Сейчас ничего не играет в Music Assistant."
+    else:
+        res["speech"] = "Не удалось удалить трек из плейлиста."
+    res["identity_forwarded"] = bool(req_ctx.forwarded)
+    return code, res
+
+
 class MCPHandler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def log_message(self, format, *args):
         pass
 
@@ -796,8 +1155,72 @@ class MCPHandler(BaseHTTPRequestHandler):
             return self._send_json(200, {"ok": True, "read_domains": sorted(ALLOWED_READ_DOMAINS), "control_domains": sorted(ALLOWED_SERVICES.keys())})
         return self._send_json(404, {"error": "Not found"})
 
+    def _handle_fastpath_post(self, path):
+        started = time.monotonic()
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        if not MUSIC_FASTPATH_ENABLED:
+            return self._send_json(503, {"ok": False, "status": "fastpath_disabled", "error": "fastpath_disabled"})
+        m = re.fullmatch(r"/music/v1/([a-z_]+)", path)
+        if not m or m.group(1) not in ALLOWED_MUSIC_FASTPATH_ACTIONS:
+            return self._send_json(404, {"ok": False, "error": "Not found"})
+        action = m.group(1)
+        ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ct != "application/json":
+            return self._send_json(415, {"ok": False, "error": "unsupported_media_type"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+        if length < 0 or length > MAX_MUSIC_BODY_BYTES:
+            self.close_connection = True
+            return self._send_json(413, {"ok": False, "error": "payload_too_large"})
+        raw_body = self.rfile.read(length) if length else b""
+
+        if not _check_music_rate_limit(f"auth:{client_ip}", 120, 60.0):
+            return self._send_json(429, {"ok": False, "error": "rate_limited"})
+        present = any(k.lower().startswith("x-quasar-") for k in self.headers.keys())
+        if not present:
+            if not _check_music_rate_limit(f"badauth:{client_ip}", 30, 60.0):
+                return self._send_json(429, {"ok": False, "error": "rate_limited"})
+            return self._send_json(401, {"ok": False, "error": "missing_identity_signature"})
+        req_ctx, id_err = parse_identity_headers(self.headers, "POST", path, raw_body)
+        if id_err is not None:
+            if not _check_music_rate_limit(f"badauth:{client_ip}", 30, 60.0):
+                return self._send_json(429, {"ok": False, "error": "rate_limited"})
+            return self._send_json(401, {"ok": False, "error": id_err})
+        if req_ctx.kill_switch:
+            return self._send_json(403, {"ok": False, "error": "identity_disabled"})
+        if not req_ctx.speaker_id:
+            return self._send_json(401, {"ok": False, "error": "missing_speaker_id"})
+
+        speaker_entry = _load_speaker_entry(req_ctx.speaker_id)
+        if speaker_entry is None or speaker_entry.get("music_provider") != "music_assistant":
+            return self._send_json(403, {"ok": False, "error": "speaker_not_allowed"})
+        if MUSIC_FASTPATH_SPEAKERS and req_ctx.speaker_id not in MUSIC_FASTPATH_SPEAKERS:
+            return self._send_json(403, {"ok": False, "error": "speaker_not_allowed"})
+
+        limit = 60 if action in ("status", "control") else 30
+        if not _check_music_rate_limit(f"sp:{req_ctx.speaker_id}:{action}", limit, 60.0):
+            return self._send_json(429, {"ok": False, "error": "rate_limited"})
+        try:
+            body = _loads_strict_json(raw_body)
+        except Exception:
+            return self._send_json(400, {"ok": False, "error": "invalid_json"})
+
+        code, out = _handle_music_fastpath(action, body, req_ctx, speaker_entry)
+        _audit_wave_call(
+            f"fastpath_{action}",
+            req_ctx,
+            bool(code < 400 and out.get("ok", False)),
+            started,
+            token_scope=out.get("token_scope", ""),
+        )
+        return self._send_json(code, out)
+
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        if path.startswith("/music/v1/"):
+            return self._handle_fastpath_post(path)
         if not hmac.compare_digest(path.encode("utf-8", "replace"), SECRET_PATH.encode("utf-8")):
             return self._send_json(404, {"error": "Not found"})
 
@@ -878,11 +1301,16 @@ class MCPHandler(BaseHTTPRequestHandler):
         return self._send_json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}})
 
 
+class BoundedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+
 if __name__ == "__main__":
     _ensure_secret_file(IDENTITY_HMAC_KEY_PATH, 32)
     _ensure_secret_file(INTERNAL_API_TOKEN_PATH, 32)
     print(f"ha-mcp-speakers listening on 0.0.0.0:8765{SECRET_PATH} -> {HA_URL}", flush=True)
-    print(f"Identity forwarding enabled: {IDENTITY_FORWARDING_ENABLED}, allow_cross_profile: {ALLOW_CROSS_PROFILE}", flush=True)
+    print(f"Identity forwarding enabled: {IDENTITY_FORWARDING_ENABLED}, allow_cross_profile: {ALLOW_CROSS_PROFILE}, music_fastpath_enabled: {MUSIC_FASTPATH_ENABLED}", flush=True)
     print(f"Allowed read domains: {sorted(ALLOWED_READ_DOMAINS)}", flush=True)
     print(f"Allowed control services: { {k: sorted(v) for k, v in ALLOWED_SERVICES.items()} }", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", 8765), MCPHandler).serve_forever()
+    BoundedHTTPServer(("0.0.0.0", 8765), MCPHandler).serve_forever()
