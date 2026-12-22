@@ -1026,9 +1026,47 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
                 if isinstance(p, dict) and str(p.get("player_id") or "").strip() == player_id:
                     state = str(p.get("playback_state") or p.get("state") or "").strip().lower()
                     break
+
+        # If native Yandex Station is actively playing in Home Assistant (e.g. "включи музыку"
+        # routed to Yandex instead of MA AirPlay), prefer its live track over any stale MA session.
+        native_cur = None
+        try:
+            native_eid = str(speaker_entry.get("ha_entity_id") or speaker_entry.get("entity_id") or "").strip()
+            if not native_eid and HA_TOKEN:
+                refresh_states()
+                target_names = {
+                    str(speaker_entry.get("name") or "").strip().lower(),
+                    str(speaker_entry.get("ma_player_name") or "").strip().lower(),
+                } - {""}
+                for eid, st_obj in (_cache.get("states") or {}).items():
+                    if not eid.startswith("media_player.yandex_station_"):
+                        continue
+                    fname = str((st_obj.get("attributes") or {}).get("friendly_name") or "").strip().lower()
+                    if fname and any(fname in tn or tn in fname for tn in target_names):
+                        native_eid = eid
+                        break
+            if native_eid and HA_TOKEN:
+                st_obj = ha_api("GET", f"/api/states/{urllib.parse.quote(native_eid, safe='')}")
+                ha_state = str((st_obj or {}).get("state") or "").strip().lower()
+                ha_attrs = (st_obj or {}).get("attributes") or {}
+                ha_title = str(ha_attrs.get("media_title") or "").strip()
+                ha_artist = str(ha_attrs.get("media_artist") or "").strip()
+                ha_src = str(ha_attrs.get("source") or "").strip().lower()
+                if ha_state == "playing" and ha_title and (not ha_src or ha_src == "станция"):
+                    native_cur = {
+                        "artist": ha_artist,
+                        "track": ha_title,
+                        "track_kind": "track",
+                        "source": "yandex_station",
+                    }
+                    state = "playing"
+        except Exception:
+            native_cur = None
+
+        use_cur = native_cur if native_cur is not None else matched_cur
         active = state in ("playing", "paused")
-        safe_artist = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(matched_cur.get("artist"), 80)) if matched_cur else ""
-        safe_track = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(matched_cur.get("track"), 100)) if matched_cur else ""
+        safe_artist = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(use_cur.get("artist"), 80)) if use_cur else ""
+        safe_track = re.sub(r"[\x00-\x1f\x7f<>]", "", _wave_clean_str(use_cur.get("track"), 100)) if use_cur else ""
         if active and (safe_artist or safe_track):
             label = f"{safe_artist} — {safe_track}" if (safe_artist and safe_track) else (safe_track or safe_artist)
             speech = f"Сейчас играет: {label}." if state == "playing" else f"На паузе: {label}."
@@ -1044,10 +1082,10 @@ def _handle_music_fastpath(action, body, req_ctx, speaker_entry):
             "playback_state": state or "idle",
             "ma_status": res.get("ma_status", ""),
             "current_track": {
-                "artist": matched_cur.get("artist", ""),
-                "track": matched_cur.get("track", ""),
-                "track_kind": matched_cur.get("track_kind", ""),
-            } if matched_cur else None,
+                "artist": use_cur.get("artist", ""),
+                "track": use_cur.get("track", ""),
+                "track_kind": use_cur.get("track_kind", ""),
+            } if use_cur else None,
             "speech": speech,
             "identity_forwarded": bool(req_ctx.forwarded),
         }
